@@ -21,8 +21,12 @@ class Settings(BaseModel):
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
     OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-1.5-flash")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "gemini-3.5-flash-lite")
     LLM_CACHE_ENABLED: bool = os.getenv("LLM_CACHE_ENABLED", "true").lower() == "true"
+
+    # ASR Settings (Hybrid Silero VAD + Gemini Multimodal Audio + Faster-Whisper Fallback)
+    ASR_MODE: str = os.getenv("ASR_MODE", "hybrid_gemini")  # "hybrid_gemini" | "whisper_only"
+    ASR_GEMINI_MODEL: str = os.getenv("ASR_GEMINI_MODEL", "gemini-3.5-flash-lite")
     
     # Semantic Embedding (Week 3)
     EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "BAAI/bge-m3")

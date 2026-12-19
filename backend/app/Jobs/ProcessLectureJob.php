@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Http\Controllers\Api\StudyAiUnifiedController;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -16,16 +17,18 @@ class ProcessLectureJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public int $timeout = 1800; // 30 phút cho bài giảng dài
+    public int $timeout = 1800;
     public int $tries = 2;
 
     protected int $lectureId;
     protected ?array $slideClicks;
+    protected ?array $confusedTimestamps;
 
-    public function __construct(int $lectureId, ?array $slideClicks = null)
+    public function __construct(int $lectureId, ?array $slideClicks = null, ?array $confusedTimestamps = null)
     {
         $this->lectureId = $lectureId;
         $this->slideClicks = $slideClicks;
+        $this->confusedTimestamps = $confusedTimestamps;
     }
 
     private function resolveLocalFilePath(?string $rawPath): string
@@ -71,7 +74,6 @@ class ProcessLectureJob implements ShouldQueue
         $courseTitle = $course ? $course->name : 'Khóa học';
 
         $aiBaseUrl = env('AI_SERVICE_URL', 'http://127.0.0.1:8001');
-        // Ensure /api/v1 prefix
         if (!str_contains($aiBaseUrl, '/api/v1')) {
             $aiBaseUrl = rtrim($aiBaseUrl, '/') . '/api/v1';
         }
@@ -80,41 +82,25 @@ class ProcessLectureJob implements ShouldQueue
         $appUrl = env('APP_URL', 'http://127.0.0.1:8000');
         $webhookUrl = rtrim($appUrl, '/') . "/api/v1/internal/lectures/{$this->lectureId}/progress";
 
-        // Update progress to 10%
         DB::table('lectures')->where('id', $this->lectureId)->update([
             'processing_status' => 'calling_ai_worker',
             'progress_percent' => 10,
             'updated_at' => now(),
         ]);
 
-        // Truy vấn mẫu giọng giảng viên đã đăng ký của môn học (nếu có)
-        $teacherEmbedding = null;
-        $voiceThreshold = 0.38;
-        if ($lecture->course_id) {
-            $voiceprint = DB::table('lecturer_voiceprints')
-                ->where('course_id', $lecture->course_id)
-                ->latest()
-                ->first();
-            if ($voiceprint && !empty($voiceprint->embedding_vector)) {
-                $teacherEmbedding = is_string($voiceprint->embedding_vector)
-                    ? json_decode($voiceprint->embedding_vector, true)
-                    : $voiceprint->embedding_vector;
-            }
-        }
-
         $resolvedSlidePath = $this->resolveLocalFilePath($lecture->slide_file_path ?? '');
         $resolvedAudioPath = $this->resolveLocalFilePath($lecture->audio_file_path ?? '');
+        $hasAudio = ($resolvedAudioPath !== '' && file_exists($resolvedAudioPath));
 
         try {
             $response = Http::timeout(1500)->post("{$aiBaseUrl}/pipeline/process-lecture", [
                 'lecture_id' => $this->lectureId,
                 'course_title' => $courseTitle,
                 'slide_path' => $resolvedSlidePath,
-                'audio_path' => $resolvedAudioPath,
+                'audio_path' => $hasAudio ? $resolvedAudioPath : null,
                 'language' => $lecture->language_mode ?? 'auto',
                 'slide_clicks' => $this->slideClicks,
-                'teacher_embedding' => $teacherEmbedding,
-                'voice_threshold' => $voiceThreshold,
+                'confused_timestamps_sec' => $this->confusedTimestamps,
                 'progress_webhook_url' => $webhookUrl,
                 'webhook_secret' => $webhookSecret,
             ]);
@@ -125,10 +111,11 @@ class ProcessLectureJob implements ShouldQueue
 
             $result = $response->json();
             $slides = $result['slides'] ?? [];
-            $transcriptSegments = $result['transcript_segments'] ?? [];
+            $durationSec = (float) ($result['metadata']['duration_sec'] ?? 0.0);
+            $pinnedTs = is_array($this->confusedTimestamps) ? array_map('floatval', $this->confusedTimestamps) : [];
 
-            DB::transaction(function () use ($lecture, $slides, $transcriptSegments) {
-                // 0. Snapshot dữ liệu người dùng tự đánh dấu/chỉnh sửa trước khi dọn bản ghi Live/cũ (tránh trùng hoặc lỗi UNIQUE)
+            DB::transaction(function () use ($slides, $pinnedTs, $durationSec) {
+                // Giữ lại các cờ "Chưa hiểu" & ghi chú sinh viên đã chỉnh sửa trực tiếp từ bảng tối giản
                 $confusedByPageIdx = [];
                 $confusedByPageText = [];
                 $prevConfusedBlocks = DB::table('lecture_slide_blocks')
@@ -144,42 +131,11 @@ class ProcessLectureJob implements ShouldQueue
                     }
                 }
 
-                // Giữ lại các ghi chú đã được sinh viên chỉnh sửa thủ công (từ lecture_notes hoặc inline_block_notes lúc Live)
                 $preservedUserNotes = [];
                 $seenTexts = [];
-                $oldSlides = DB::table('slides')->where('lecture_id', $this->lectureId)->get();
-                $oldSlideIdMap = $oldSlides->pluck('slide_number', 'id');
-                $oldSlideIds = $oldSlides->pluck('id');
-
-                if ($oldSlideIds->isNotEmpty()) {
-                    $editedLecNotes = DB::table('lecture_notes as ln')
-                        ->leftJoin('evidences as ev', 'ln.evidence_id', '=', 'ev.id')
-                        ->whereIn('ln.slide_id', $oldSlideIds)
-                        ->where('ln.is_edited_by_user', true)
-                        ->select('ln.slide_id', 'ln.bullet_content', 'ln.term_explanations', 'ev.exact_quote', 'ev.start_time_sec', 'ev.end_time_sec')
-                        ->get();
-                    foreach ($editedLecNotes as $en) {
-                        $txt = trim((string) $en->bullet_content);
-                        if ($txt === '' || isset($seenTexts[$txt])) {
-                            continue;
-                        }
-                        $seenTexts[$txt] = true;
-                        $sNum = (int) ($oldSlideIdMap[$en->slide_id] ?? 1);
-                        $preservedUserNotes[] = [
-                            'slide_number' => $sNum,
-                            'block_id' => null,
-                            'bullet_content' => $txt,
-                            'exact_quote' => (string) ($en->exact_quote ?: $txt),
-                            'start_time_sec' => (float) ($en->start_time_sec ?? 0.0),
-                            'end_time_sec' => (float) ($en->end_time_sec ?? 0.0),
-                            'term_explanations' => $en->term_explanations ?: json_encode(['category' => 'user_edited']),
-                        ];
-                    }
-                }
-
                 $editedInlineNotes = DB::table('inline_block_notes')
                     ->where('lecture_id', $this->lectureId)
-                    ->whereColumn('updated_at', '>', 'created_at')
+                    ->where('is_edited_by_user', true)
                     ->get();
                 foreach ($editedInlineNotes as $ein) {
                     $txt = trim((string) $ein->explanation_text);
@@ -190,53 +146,24 @@ class ProcessLectureJob implements ShouldQueue
                     $preservedUserNotes[] = [
                         'slide_number' => $this->extractSlideNumberFromBlockId($ein->block_id),
                         'block_id' => $ein->block_id,
-                        'bullet_content' => $txt,
-                        'exact_quote' => (string) ($ein->raw_transcript ?: $txt),
-                        'start_time_sec' => (float) ($ein->timestamp_start_sec ?? 0.0),
-                        'end_time_sec' => (float) ($ein->timestamp_end_sec ?? 0.0),
-                        'term_explanations' => json_encode(['category' => 'user_edited']),
+                        'explanation_text' => $txt,
+                        'category' => (string) ($ein->category ?? 'core_explanation'),
+                        'raw_transcript' => (string) ($ein->raw_transcript ?: $txt),
+                        'timestamp_start_sec' => (float) ($ein->timestamp_start_sec ?? 0.0),
+                        'timestamp_end_sec' => (float) ($ein->timestamp_end_sec ?? 0.0),
                     ];
                 }
 
-                // Dọn sạch toàn bộ bảng con cũ của bài giảng theo đúng thứ tự khóa ngoại
+                // Dọn dữ liệu cũ trước khi ghi mới
                 DB::table('block_concept_highlights')->where('lecture_id', $this->lectureId)->delete();
                 DB::table('inline_block_notes')->where('lecture_id', $this->lectureId)->delete();
                 DB::table('lecture_slide_blocks')->where('lecture_id', $this->lectureId)->delete();
-                DB::table('transcript_segments')->where('lecture_id', $this->lectureId)->delete();
-                DB::table('slide_alignments')->where('lecture_id', $this->lectureId)->delete();
-                DB::table('concept_occurrences')->where('lecture_id', $this->lectureId)->delete();
-                if ($oldSlideIds->isNotEmpty()) {
-                    DB::table('lecture_notes')->whereIn('slide_id', $oldSlideIds)->delete();
-                }
-                DB::table('evidences')->where('lecture_id', $this->lectureId)->delete();
-                DB::table('slides')->where('lecture_id', $this->lectureId)->delete();
 
-                // 1. Lưu từng slide và ghi chú tương ứng trước để lấy slide_id thật
-                $slideNumberToId = [];
-                $slideBlocksMap = []; // slideNumber => [blockId1, blockId2, ...]
+                $slideBlocksMap = [];
 
                 foreach ($slides as $idx => $s) {
                     $slideNumber = (int) ($s['slide_number'] ?? ($idx + 1));
-                    $slideTitle = (string) ($s['title'] ?? "Slide {$slideNumber}");
                     $rawText = (string) ($s['extracted_text'] ?? $s['raw_text'] ?? '');
-                    $terms = $s['terms'] ?? $s['extracted_terms'] ?? [];
-                    $termsJson = is_array($terms) ? json_encode($terms, JSON_UNESCAPED_UNICODE) : (string) $terms;
-
-                    $slideId = DB::table('slides')->insertGetId([
-                        'lecture_id' => $this->lectureId,
-                        'slide_number' => $slideNumber,
-                        'page_number' => $slideNumber,
-                        'title' => $slideTitle,
-                        'raw_text' => $rawText,
-                        'slide_text' => $rawText,
-                        'extracted_terms' => $termsJson,
-                        'summary' => (string) ($s['summary'] ?? ''),
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                    ]);
-                    $slideNumberToId[$slideNumber] = $slideId;
-
-                    // Lưu Slide Blocks để phục vụ Inline Viewer (khôi phục cờ is_confused nếu sinh viên đã đánh dấu lúc Live)
                     $cleanedBullets = $s['cleaned_slide_bullets'] ?? [];
                     if (empty($cleanedBullets) && !empty($rawText)) {
                         $cleanedBullets = array_filter(array_map('trim', explode("\n", $rawText)));
@@ -255,8 +182,8 @@ class ProcessLectureJob implements ShouldQueue
                             'slide_page' => $slideNumber,
                             'block_index' => $blockIndex,
                             'block_id' => $blockId,
-                            'kind' => ($blockIndex === 1 && strlen($bText) < 80) ? 'heading' : 'bullet',
-                            'original_slide_text' => $bText,
+                            'kind' => ($blockIndex === 1 && strlen((string) $bText) < 80) ? 'heading' : 'bullet',
+                            'original_slide_text' => (string) $bText,
                             'is_confused' => $wasConfused,
                             'last_spoken_sec' => null,
                             'created_at' => now(),
@@ -266,10 +193,9 @@ class ProcessLectureJob implements ShouldQueue
                         $blockIndex++;
                     }
 
-                    // Lưu Notes & Evidences
                     $notes = $s['notes'] ?? [];
                     $totalBlocks = count($slideBlocksMap[$slideNumber]);
-                    foreach ($notes as $nIdx => $n) {
+                    foreach ($notes as $n) {
                         $headline = (string) ($n['headline'] ?? '');
                         $content = (string) ($n['content'] ?? '');
                         $bulletContent = !empty($headline) ? "{$headline}: {$content}" : $content;
@@ -279,30 +205,8 @@ class ProcessLectureJob implements ShouldQueue
                         }
                         $startSec = (float) ($n['start_time_sec'] ?? 0.0);
                         $endSec = (float) ($n['end_time_sec'] ?? 0.0);
+                        $category = substr((string) ($n['category'] ?? 'core_explanation'), 0, 40);
 
-                        $evidenceId = DB::table('evidences')->insertGetId([
-                            'source_type' => 'lecture_audio',
-                            'lecture_id' => $this->lectureId,
-                            'slide_id' => $slideId,
-                            'raw_message_id' => null,
-                            'exact_quote' => $evidenceQuote,
-                            'start_time_sec' => $startSec,
-                            'end_time_sec' => $endSec,
-                            'created_at' => now(),
-                            'updated_at' => now(),
-                        ]);
-
-                        DB::table('lecture_notes')->insert([
-                            'slide_id' => $slideId,
-                            'evidence_id' => $evidenceId,
-                            'bullet_content' => $bulletContent,
-                            'term_explanations' => json_encode(['category' => $n['category'] ?? 'core_explanation']),
-                            'is_edited_by_user' => false,
-                            'created_at' => now(),
-                            'updated_at' => now(),
-                        ]);
-
-                        // Gắn đúng block theo target_block_id hợp lệ; fallback b1 chỉ khi slide có 1 block
                         $validBlocks = $slideBlocksMap[$slideNumber] ?? [];
                         $targetBlockId = "slide_{$slideNumber}_b1";
                         $llmTarget = $n['target_block_id'] ?? null;
@@ -318,24 +222,34 @@ class ProcessLectureJob implements ShouldQueue
                             'lecture_id' => $this->lectureId,
                             'block_id' => $targetBlockId,
                             'explanation_text' => $bulletContent,
+                            'category' => $category ?: 'core_explanation',
                             'raw_transcript' => $evidenceQuote,
                             'timestamp_start_sec' => $startSec,
                             'timestamp_end_sec' => $endSec,
                             'novelty_score' => 0.85,
                             'jumped_non_linear' => false,
+                            'is_edited_by_user' => false,
                             'created_at' => now(),
                             'updated_at' => now(),
                         ]);
+
+                        if (!empty($pinnedTs) && ($startSec > 0.0 || $endSec > 0.0)) {
+                            foreach ($pinnedTs as $tsVal) {
+                                if ($tsVal >= ($startSec - 15.0) && $tsVal <= ($endSec + 15.0)) {
+                                    DB::table('lecture_slide_blocks')
+                                        ->where('lecture_id', $this->lectureId)
+                                        ->where('block_id', $targetBlockId)
+                                        ->update(['is_confused' => true, 'updated_at' => now()]);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
 
-                // 1B. Khôi phục các ghi chú đã được sinh viên chỉnh sửa thủ công (is_edited_by_user = true)
+                // Khôi phục ghi chú sinh viên đã chỉnh sửa thủ công
                 foreach ($preservedUserNotes as $un) {
                     $sNum = (int) $un['slide_number'];
-                    $slideId = $slideNumberToId[$sNum] ?? reset($slideNumberToId) ?: null;
-                    if (!$slideId) {
-                        continue;
-                    }
                     $validBlocks = $slideBlocksMap[$sNum] ?? [];
                     $targetBlockId = "slide_{$sNum}_b1";
                     if (!empty($un['block_id']) && in_array($un['block_id'], $validBlocks, true)) {
@@ -346,72 +260,38 @@ class ProcessLectureJob implements ShouldQueue
                         $targetBlockId = $validBlocks[0];
                     }
 
-                    $evId = DB::table('evidences')->insertGetId([
-                        'source_type' => 'lecture_audio',
+                    DB::table('inline_block_notes')->insert([
                         'lecture_id' => $this->lectureId,
-                        'slide_id' => $slideId,
-                        'raw_message_id' => null,
-                        'exact_quote' => $un['exact_quote'],
-                        'start_time_sec' => $un['start_time_sec'],
-                        'end_time_sec' => $un['end_time_sec'],
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                    ]);
-
-                    DB::table('lecture_notes')->insert([
-                        'slide_id' => $slideId,
-                        'evidence_id' => $evId,
-                        'bullet_content' => $un['bullet_content'],
-                        'term_explanations' => $un['term_explanations'],
+                        'block_id' => $targetBlockId,
+                        'explanation_text' => $un['explanation_text'],
+                        'category' => $un['category'] ?: 'core_explanation',
+                        'raw_transcript' => $un['raw_transcript'],
+                        'timestamp_start_sec' => $un['timestamp_start_sec'],
+                        'timestamp_end_sec' => $un['timestamp_end_sec'],
+                        'novelty_score' => 0.95,
+                        'jumped_non_linear' => false,
                         'is_edited_by_user' => true,
                         'created_at' => now()->subSeconds(5),
                         'updated_at' => now(),
                     ]);
-
-                    DB::table('inline_block_notes')->insert([
-                        'lecture_id' => $this->lectureId,
-                        'block_id' => $targetBlockId,
-                        'explanation_text' => $un['bullet_content'],
-                        'raw_transcript' => $un['exact_quote'],
-                        'timestamp_start_sec' => $un['start_time_sec'],
-                        'timestamp_end_sec' => $un['end_time_sec'],
-                        'novelty_score' => 0.95,
-                        'jumped_non_linear' => false,
-                        'created_at' => now()->subSeconds(5),
-                        'updated_at' => now(),
-                    ]);
                 }
 
-                // 2. Lưu transcript segments với aligned_slide_id thật
-                foreach ($transcriptSegments as $seg) {
-                    $alignedNum = (int) ($seg['aligned_slide_number'] ?? $seg['aligned_slide_id'] ?? 1);
-                    $alignedSlideId = $slideNumberToId[$alignedNum] ?? null;
-
-                    DB::table('transcript_segments')->insert([
-                        'lecture_id' => $this->lectureId,
-                        'aligned_slide_id' => $alignedSlideId,
-                        'start_time_sec' => (float) ($seg['start_time_sec'] ?? $seg['start_sec'] ?? 0.0),
-                        'end_time_sec' => (float) ($seg['end_time_sec'] ?? $seg['end_sec'] ?? 0.0),
-                        'text' => (string) ($seg['text'] ?? ''),
-                        'novelty_score' => (float) ($seg['novelty_score'] ?? 0.5),
-                        'created_at' => now(),
-                        'updated_at' => now(),
-                    ]);
-                }
-
-                // Cập nhật trạng thái hoàn thành
-                DB::table('lectures')->where('id', $this->lectureId)->update([
+                $lectureUpdates = [
                     'processing_status' => 'completed',
                     'progress_percent' => 100,
                     'status' => 'completed',
                     'error_message' => null,
                     'updated_at' => now(),
-                ]);
+                ];
+                if ($durationSec > 0.0) {
+                    $lectureUpdates['duration_sec'] = $durationSec;
+                }
+                DB::table('lectures')->where('id', $this->lectureId)->update($lectureUpdates);
             });
 
             if ($lecture->course_id) {
                 try {
-                    app(\App\Http\Controllers\Api\StudyAiUnifiedController::class)->syncLectureToMindmap(
+                    app(StudyAiUnifiedController::class)->syncLectureToMindmap(
                         (int) $lecture->course_id,
                         $this->lectureId,
                         true

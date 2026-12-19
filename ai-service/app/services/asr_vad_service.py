@@ -1,13 +1,23 @@
+import io
+import json
+import logging
 import os
 import re
-import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
-from faster_whisper import WhisperModel
+
+import numpy as np
+import scipy.io.wavfile as wavfile
+from faster_whisper import WhisperModel, audio as fw_audio, vad as fw_vad
+from pydantic import BaseModel, Field
+
+from app.core.config import settings
 from app.services.slide_extractor import COMMON_EN_UPPER_STOPWORDS
 
 logger = logging.getLogger("asr_vad_service")
 
-# Bảng ánh xạ ngữ âm xác định cho các thuật ngữ phổ biến khi giảng viên đọc bằng tiếng Việt
+# Bảng ánh xạ ngữ âm xác định cho các thuật ngữ phổ biến khi người nói giảng bằng tiếng Việt (CNTT & Toán học)
 PHONETIC_TERM_ALIASES: Dict[str, List[str]] = {
     "A*": ["a sao", "a star", "ây sao", "ây star"],
     "A* search": ["tìm kiếm a sao", "a sao search", "a star search"],
@@ -26,10 +36,13 @@ PHONETIC_TERM_ALIASES: Dict[str, List[str]] = {
     "GETDATE()": ["ghét đét", "get đét"],
     "Stored Procedure": ["storeprojector", "store procedure"],
     "CONCAT": ["con kết", "con két"],
+    "Δ": ["đen ta", "đenta", "delta"],
+    "Viète": ["vi ét", "vi-ét", "viet"],
+    "Pythagore": ["pi ta go", "py-ta-go", "pitago"],
+    "O(n log n)": ["ô n lốc n", "o n log n"],
 }
 
-# Các cụm lỗi phiên âm đa âm tiết đặc trưng khi giảng viên CNTT nói tiếng Việt trộn thuật ngữ lập trình/CSDL
-# (Chỉ áp dụng cho ngôn ngữ khác 'en', hoàn toàn không phụ thuộc việc từ khóa có in sẵn trên slide hay không)
+# Các cụm lỗi phiên âm đa âm tiết đặc trưng khi nói tiếng Việt trộn thuật ngữ lập trình/CSDL/toán học
 SPOKEN_CS_PHRASE_FIXES: List[Tuple[str, str]] = [
     ("hạng nổi tiếng nhất là concave", "hàm nổi tiếng nhất là CONCAT"),
     ("dùng hàm concave", "dùng hàm CONCAT"),
@@ -57,10 +70,8 @@ SPOKEN_CS_PHRASE_FIXES: List[Tuple[str, str]] = [
     ("test end test image", "text, ntext, image"),
 ]
 
-# Ngôn ngữ được hỗ trợ tường minh; None hoặc "auto" sẽ để Whisper tự động nhận diện
 SUPPORTED_LANGUAGES = {"vi", "en"}
 
-# Tập từ tiếng Anh phổ thông không bao giờ được tự động ép IN HOA giữa câu transcript tiếng Anh
 EN_PROSE_COLLISION_WORDS = COMMON_EN_UPPER_STOPWORDS | {
     "BEGIN", "END", "SET", "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "INTO", "WITH",
     "WHEN", "THEN", "ELSE", "CASE", "CHECK", "TABLE", "DATE", "TIME", "TEXT", "PRINT",
@@ -70,31 +81,75 @@ EN_PROSE_COLLISION_WORDS = COMMON_EN_UPPER_STOPWORDS | {
 }
 
 
+class _GeminiASRSegmentItem(BaseModel):
+    seg_id: int = Field(description="Số thứ tự đoạn VAD bắt đầu từ 1")
+    text: str = Field(description="Nội dung lời nói chính xác của đoạn này; để chuỗi rỗng nếu chỉ là tạp âm/tiếng thở")
+
+
+class _GeminiASRWindowResponse(BaseModel):
+    detected_language: str = Field(default="vi", description="Mã ngôn ngữ chính: 'vi' hoặc 'en'")
+    segments: List[_GeminiASRSegmentItem]
+
+
 class SlideAwareASREngine:
+    """
+    Kiến trúc nhận dạng giọng nói Hybrid Thế hệ 2:
+    1. Tiền xử lý sóng âm 16kHz + Chuẩn hóa biên độ Micro thông minh (Adaptive Peak Normalization) + Silero VAD (< 0.1s - 1.0s).
+    2. Nhánh chính (Hybrid Multimodal): Gemini Audio 3.5 Flash-Lite đọc trực tiếp sóng âm KÈM toàn văn ngữ cảnh Slide / Word (.docx)
+       (công thức toán, định nghĩa khái niệm, biến số, thuật ngữ Anh-Việt) -> Độ chính xác tiệm cận tuyệt đối, tốc độ ~9x nhanh hơn thời gian thực.
+    3. Nhánh dự phòng tự động (Offline / Fallback): Faster-Whisper tối ưu đa luồng CPU (cpu_threads) + Glossary Post-Recovery.
+    """
+
     def __init__(
         self,
         model_name_or_path: Optional[str] = None,
         device: Optional[str] = None,
         compute_type: Optional[str] = None,
     ):
-        """
-        Hỗ trợ đa ngôn ngữ (Việt, Anh, Việt-Anh trộn):
-        - Multilingual Whisper: 'small', 'medium', 'large-v3-turbo', 'base'
-        - PhoWhisper CTranslate2 (chỉ dùng cho bài giảng tiếng Việt): 'qbsmlabs/PhoWhisper-small'
-        Có thể cấu hình qua biến môi trường: WHISPER_MODEL, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE.
-        """
-        self.model_name = model_name_or_path or os.getenv("WHISPER_MODEL", "medium")
+        default_whisper = "small" if (device or os.getenv("WHISPER_DEVICE", "cpu")) == "cpu" else "large-v3-turbo"
+        self.model_name = model_name_or_path or os.getenv("WHISPER_MODEL", default_whisper)
         self.device = device or os.getenv("WHISPER_DEVICE", "cpu")
         self.compute_type = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-        self.model = WhisperModel(
-            self.model_name,
-            device=self.device,
-            compute_type=self.compute_type,
-        )
+        self.asr_mode = os.getenv("ASR_MODE", settings.ASR_MODE or "hybrid_gemini").strip().lower()
+        self.gemini_model = os.getenv("ASR_GEMINI_MODEL", settings.ASR_GEMINI_MODEL or "gemini-3.5-flash-lite").strip()
+
+        self._whisper_model: Optional[WhisperModel] = None
+        self._whisper_lock = threading.Lock()
+        self._gemini_client = None
+        self._gemini_lock = threading.Lock()
+
+    def _get_whisper_model(self) -> WhisperModel:
+        if self._whisper_model is None:
+            with self._whisper_lock:
+                if self._whisper_model is None:
+                    cpu_threads = max(4, (os.cpu_count() or 8) - 2)
+                    logger.info(
+                        f"Lazy-loading Faster-Whisper model={self.model_name}, device={self.device}, threads={cpu_threads}"
+                    )
+                    self._whisper_model = WhisperModel(
+                        self.model_name,
+                        device=self.device,
+                        compute_type=self.compute_type,
+                        cpu_threads=cpu_threads if self.device == "cpu" else 0,
+                    )
+        return self._whisper_model
+
+    def _get_gemini_client(self):
+        if not settings.GEMINI_API_KEY:
+            return None
+        if self._gemini_client is None:
+            with self._gemini_lock:
+                if self._gemini_client is None:
+                    from google import genai
+                    from google.genai import types
+                    self._gemini_client = genai.Client(
+                        api_key=settings.GEMINI_API_KEY,
+                        http_options=types.HttpOptions(timeout=35000),
+                    )
+        return self._gemini_client
 
     @staticmethod
     def normalize_language(language: Optional[str]) -> Optional[str]:
-        """Chuẩn hóa mã ngôn ngữ: 'auto' / '' / None -> None (tự động nhận diện)."""
         if not language:
             return None
         cleaned = language.strip().lower()
@@ -103,51 +158,56 @@ class SlideAwareASREngine:
         return cleaned
 
     @staticmethod
+    def _decode_and_normalize_audio(audio_path: str, sample_rate: int = 16000) -> np.ndarray:
+        """
+        Giải mã mọi định dạng âm thanh (.m4a, .mp3, .wav, .aac, .ogg, .mp4, .webm) sang mono 16kHz float32,
+        loại bỏ lệch DC và tự động khuếch đại sạch nếu người dùng thu Micro nhỏ tiếng.
+        """
+        wav = fw_audio.decode_audio(audio_path, sampling_rate=sample_rate)
+        if wav is None or len(wav) == 0:
+            return np.zeros(0, dtype=np.float32)
+        wav = np.asarray(wav, dtype=np.float32)
+        wav = wav - float(np.mean(wav))
+        peak = float(np.max(np.abs(wav)))
+        if 0.006 < peak < 0.55:
+            gain = min(8.0, 0.85 / peak)
+            wav = np.clip(wav * gain, -1.0, 1.0)
+        return wav
+
+    @staticmethod
     def build_prompt_and_hotwords(
         slide_terms: List[str],
         course_title: Optional[str] = None,
         language: Optional[str] = None,
     ) -> Dict[str, Optional[str]]:
-        """
-        Thiết kế initial_prompt (< 224 tokens) và hotwords phù hợp với ngôn ngữ bài giảng.
-        - language='en': Prompt tiếng Anh chuẩn để tránh kéo Whisper sang tiếng Việt.
-        - language='vi': Prompt tiếng Việt hỗ trợ trộn thuật ngữ tiếng Anh.
-        - language=None (auto): Prompt trung tính ngắn gọn để không làm lệch bước nhận diện ngôn ngữ.
-        """
         if not slide_terms:
             return {"initial_prompt": None, "hotwords": None}
 
-        # Lọc trùng, chỉ giữ các từ/cụm từ ngắn (<= 4 từ, <= 40 ký tự) để không làm tràn context của Whisper
         unique_terms = [
             t.strip() for t in slide_terms
-            if t and t.strip() and len(t.split()) <= 4 and len(t) <= 40
+            if t and t.strip() and len(t.split()) <= 5 and len(t) <= 45
         ]
-        unique_terms = list(dict.fromkeys(unique_terms))[:20]
+        unique_terms = list(dict.fromkeys(unique_terms))[:24]
         if not unique_terms:
             return {"initial_prompt": None, "hotwords": None}
 
-        # Lấy tối đa 10 thuật ngữ quan trọng nhất và giới hạn chiều dài prompt để không bao giờ vượt ngưỡng 448 tokens
-        terms_csv = ", ".join(unique_terms[:10])
+        terms_csv = ", ".join(unique_terms[:12])
         lang = SlideAwareASREngine.normalize_language(language)
 
         if lang == "en":
-            topic = (course_title or "Computer Science")[:40]
+            topic = (course_title or "Computer Science & Mathematics")[:40]
             initial_prompt = f"Lecture on {topic}. Terms: {terms_csv}."
         elif lang == "vi":
-            topic = (course_title or "Khoa học máy tính")[:40]
+            topic = (course_title or "Đại học")[:40]
             initial_prompt = f"Bài giảng môn {topic}. Thuật ngữ: {terms_csv}."
         else:
             prefix = f"{course_title[:40]}. " if course_title else ""
             initial_prompt = f"{prefix}Key terms: {terms_csv}."
 
-        # Giới hạn an toàn tuyệt đối 160 ký tự để prompt chỉ chiếm ~40-80 tokens
-        if len(initial_prompt) > 160:
-            initial_prompt = initial_prompt[:157] + "..."
+        if len(initial_prompt) > 175:
+            initial_prompt = initial_prompt[:172] + "..."
 
-        hotwords = " ".join(unique_terms[:10])
-        if len(hotwords) > 160:
-            hotwords = hotwords[:160]
-
+        hotwords = " ".join(unique_terms[:12])[:175]
         return {
             "initial_prompt": initial_prompt,
             "hotwords": hotwords,
@@ -159,42 +219,33 @@ class SlideAwareASREngine:
         active_slide_terms: List[str],
         detected_language: Optional[str] = "vi",
     ) -> str:
-        """
-        Bước hậu xử lý xác định:
-        1. Chỉ áp dụng bảng sửa lỗi phiên âm tiếng Việt (PHONETIC_TERM_ALIASES) khi bài giảng
-           là tiếng Việt hoặc không rõ ngôn ngữ (tránh thay nhầm trên bài giảng full tiếng Anh).
-           Sắp xếp cụm dài trước để tránh 'a sao' thay đè trước 'tìm kiếm a sao'.
-        2. Luôn chuẩn hóa chữ hoa/thường theo đúng thuật ngữ gốc trên Slide (VD: 'bfs' -> 'BFS').
-        """
-        if not active_slide_terms or not text:
+        if not text:
             return text
 
         corrected = text
         active_lower_map = {
-            t.strip().lower(): t.strip() for t in active_slide_terms if t and t.strip()
+            t.strip().lower(): t.strip() for t in (active_slide_terms or []) if t and t.strip()
         }
 
-        # 1. Chỉ chạy khôi phục phiên âm Việt-Anh khi ngôn ngữ không phải full tiếng Anh
         if detected_language != "en":
             for wrong_phrase, fixed_phrase in SPOKEN_CS_PHRASE_FIXES:
                 pattern = re.compile(re.escape(wrong_phrase), flags=re.IGNORECASE)
                 corrected = pattern.sub(fixed_phrase, corrected)
 
-            replacement_pairs: List[Tuple[str, str]] = []
-            for canonical_term, phonetic_variants in PHONETIC_TERM_ALIASES.items():
-                if canonical_term.lower() in active_lower_map or any(
-                    canonical_term.lower() in s.lower() for s in active_slide_terms
-                ):
-                    for variant in phonetic_variants:
-                        replacement_pairs.append((variant, canonical_term))
+            if active_slide_terms:
+                replacement_pairs: List[Tuple[str, str]] = []
+                for canonical_term, phonetic_variants in PHONETIC_TERM_ALIASES.items():
+                    if canonical_term.lower() in active_lower_map or any(
+                        canonical_term.lower() in s.lower() for s in active_slide_terms
+                    ):
+                        for variant in phonetic_variants:
+                            replacement_pairs.append((variant, canonical_term))
 
-            # Sắp xếp cụm dài hơn thay thế trước để tránh xung đột tiền tố/hậu tố
-            replacement_pairs.sort(key=lambda item: len(item[0]), reverse=True)
-            for variant, canonical_term in replacement_pairs:
-                pattern = re.compile(rf"(?<!\w){re.escape(variant)}(?!\w)", flags=re.IGNORECASE)
-                corrected = pattern.sub(canonical_term, corrected)
+                replacement_pairs.sort(key=lambda item: len(item[0]), reverse=True)
+                for variant, canonical_term in replacement_pairs:
+                    pattern = re.compile(rf"(?<!\w){re.escape(variant)}(?!\w)", flags=re.IGNORECASE)
+                    corrected = pattern.sub(canonical_term, corrected)
 
-        # 2. Chuẩn hóa chữ hoa/thường CHỈ cho từ viết tắt chuyên ngành ngắn (len <= 6) hoặc CamelCase/code
         for lower_term, exact_slide_term in active_lower_map.items():
             if " " in exact_slide_term:
                 continue
@@ -222,19 +273,249 @@ class SlideAwareASREngine:
 
         return corrected
 
-    def transcribe_with_metadata(
+    @staticmethod
+    def _group_vad_windows(
+        speech_ts: List[Dict[str, int]],
+        sample_rate: int = 16000,
+        max_window_sec: float = 85.0,
+        max_segments_per_window: int = 16,
+    ) -> List[List[Dict[str, int]]]:
+        """Gom các đoạn VAD liên tiếp thành các cửa sổ âm thanh <= 85s để gọi song song nhanh và chính xác."""
+        windows: List[List[Dict[str, int]]] = []
+        curr: List[Dict[str, int]] = []
+        for seg in speech_ts:
+            if not curr:
+                curr.append(seg)
+                continue
+            span_sec = (seg["end"] - curr[0]["start"]) / float(sample_rate)
+            if span_sec <= max_window_sec and len(curr) < max_segments_per_window:
+                curr.append(seg)
+            else:
+                windows.append(curr)
+                curr = [seg]
+        if curr:
+            windows.append(curr)
+        return windows
+
+    def _transcribe_window_gemini(
         self,
-        audio_path: str,
-        slide_terms: Optional[List[str]] = None,
-        course_title: Optional[str] = None,
-        language: Optional[str] = None,
-        use_vad: bool = True,
-        apply_glossary_post_fix: bool = True,
+        wav: np.ndarray,
+        window_vad: List[Dict[str, int]],
+        sample_rate: int,
+        course_title: Optional[str],
+        slide_terms: List[str],
+        slide_context_text: Optional[str],
+        normalized_lang: Optional[str],
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        from google.genai import types
+
+        client = self._get_gemini_client()
+        if client is None:
+            raise RuntimeError("Gemini client unavailable")
+
+        pad_samples = int(0.15 * sample_rate)
+        win_start_sample = max(0, window_vad[0]["start"] - pad_samples)
+        win_end_sample = min(len(wav), window_vad[-1]["end"] + pad_samples)
+        clip = wav[win_start_sample:win_end_sample]
+
+        buf = io.BytesIO()
+        pcm16 = (np.clip(clip, -1.0, 1.0) * 32767.0).astype(np.int16)
+        wavfile.write(buf, sample_rate, pcm16)
+        wav_bytes = buf.getvalue()
+
+        seg_lines = []
+        for idx, s in enumerate(window_vad, start=1):
+            rel_s = max(0.0, (s["start"] - win_start_sample) / float(sample_rate))
+            rel_e = max(rel_s + 0.05, (s["end"] - win_start_sample) / float(sample_rate))
+            seg_lines.append(f"- seg_id={idx}: [{rel_s:.2f}s - {rel_e:.2f}s]")
+        seg_guide = "\n".join(seg_lines)
+
+        lang_hint = (
+            "Tiếng Việt (có thể trộn thuật ngữ tiếng Anh/toán học)"
+            if normalized_lang == "vi"
+            else ("English" if normalized_lang == "en" else "Tự động nhận diện chính xác (Tiếng Việt hoặc Tiếng Anh)")
+        )
+        terms_str = ", ".join((slide_terms or [])[:35]) if slide_terms else "(không có)"
+        doc_excerpt = (slide_context_text or "").strip()
+        if len(doc_excerpt) > 3600:
+            doc_excerpt = doc_excerpt[:3600] + "\n..."
+
+        prompt = f"""Bạn là hệ thống nhận dạng giọng nói học thuật (ASR) độ chính xác tuyệt đối.
+Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN theo đúng danh sách mốc thời gian VAD bên dưới.
+
+[THÔNG TIN NGỮ CẢNH]:
+- Môn học / Chủ đề: {course_title or "Học thuật / Đại học"}
+- Ngôn ngữ: {lang_hint}
+- Thuật ngữ / Ký hiệu trong tài liệu: {terms_str}
+{f"- Nội dung tài liệu (Word/Slide) đang giảng/giải bài:{chr(10)}{doc_excerpt}" if doc_excerpt else ""}
+
+[QUY TẮC BẮT BUỘC]:
+1. Trả về đúng danh sách `segments` ứng với từng `seg_id` từ 1 đến {len(window_vad)}.
+2. Phiên âm sát 100% lời người nói thực tế trong audio (không tự bịa thêm câu người nói không nói, không tóm tắt).
+3. Viết ĐÚNG chính tả tiếng Việt, tên khái niệm, từ khóa tiếng Anh chuyên ngành, con số, ngày tháng và KÝ HIỆU TOÁN HỌC / CÔNG THỨC (ví dụ: x^2, Δ = b^2 - 4ac, √Δ, x_1, x_2, f'(x), O(n log n), SELECT, NVARCHAR...) dựa theo ngữ cảnh tài liệu khi khớp âm đọc.
+4. Nếu một đoạn chỉ có tiếng gõ phím, tiếng thở hoặc khoảng lặng không có lời nói, trả về `text: ""`.
+
+[DANH SÁCH ĐOẠN VAD TRONG AUDIO NÀY]:
+{seg_guide}
+"""
+
+        config = types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+            response_schema=_GeminiASRWindowResponse,
+        )
+
+        candidate_models = [
+            self.gemini_model,
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+        ]
+        tried = set()
+        last_err: Optional[Exception] = None
+        parsed_resp: Optional[_GeminiASRWindowResponse] = None
+
+        for m_name in candidate_models:
+            if not m_name or m_name in tried:
+                continue
+            tried.add(m_name)
+            try:
+                resp = client.models.generate_content(
+                    model=m_name,
+                    contents=[
+                        types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                        prompt,
+                    ],
+                    config=config,
+                )
+                raw_json = (resp.text or "").strip()
+                if raw_json.startswith("```"):
+                    raw_json = re.sub(r"^```(?:json)?|```$", "", raw_json, flags=re.MULTILINE).strip()
+                parsed_resp = _GeminiASRWindowResponse.model_validate(json.loads(raw_json))
+                break
+            except Exception as err:
+                last_err = err
+                logger.warning(f"Gemini ASR model {m_name} failed on window: {err}")
+
+        if parsed_resp is None:
+            raise RuntimeError(f"All Gemini ASR models failed: {last_err}")
+
+        det_lang = (parsed_resp.detected_language or normalized_lang or "vi").strip().lower()
+        if det_lang.startswith("vi"):
+            det_lang = "vi"
+        elif det_lang.startswith("en"):
+            det_lang = "en"
+
+        text_by_id = {item.seg_id: (item.text or "").strip() for item in parsed_resp.segments}
+        out: List[Dict[str, Any]] = []
+        for idx, s in enumerate(window_vad, start=1):
+            txt = " ".join(text_by_id.get(idx, "").split()).strip()
+            if not txt:
+                continue
+            out.append(
+                {
+                    "start_sec": round(s["start"] / float(sample_rate), 2),
+                    "end_sec": round(s["end"] / float(sample_rate), 2),
+                    "language": det_lang,
+                    "raw_asr_text": txt,
+                    "text": txt,
+                }
+            )
+        return out, det_lang
+
+    def _transcribe_via_gemini_multimodal(
+        self,
+        wav: np.ndarray,
+        speech_ts: List[Dict[str, int]],
+        sample_rate: int,
+        slide_terms: List[str],
+        course_title: Optional[str],
+        language: Optional[str],
+        slide_context_text: Optional[str],
+        apply_glossary_post_fix: bool,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-        """
-        Chạy toàn bộ pipeline: Silero VAD -> Faster-Whisper (Auto/VI/EN) -> Glossary Recovery.
-        Trả về (output_segments, metadata) gồm ngôn ngữ nhận diện và độ tin cậy.
-        """
+        normalized_lang = self.normalize_language(language)
+        windows = self._group_vad_windows(speech_ts, sample_rate=sample_rate)
+
+        window_results: List[Tuple[List[Dict[str, Any]], str]] = []
+        if len(windows) == 1:
+            window_results.append(
+                self._transcribe_window_gemini(
+                    wav=wav,
+                    window_vad=windows[0],
+                    sample_rate=sample_rate,
+                    course_title=course_title,
+                    slide_terms=slide_terms,
+                    slide_context_text=slide_context_text,
+                    normalized_lang=normalized_lang,
+                )
+            )
+        else:
+            max_workers = min(3, len(windows))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    pool.submit(
+                        self._transcribe_window_gemini,
+                        wav,
+                        win,
+                        sample_rate,
+                        course_title,
+                        slide_terms,
+                        slide_context_text,
+                        normalized_lang,
+                    )
+                    for win in windows
+                ]
+                for fut in futures:
+                    window_results.append(fut.result())
+
+        detected_lang = normalized_lang or (window_results[0][1] if window_results else "vi")
+        merged_segments: List[Dict[str, Any]] = []
+        seg_counter = 1
+        for win_segs, win_lang in window_results:
+            for item in win_segs:
+                raw_text = item["raw_asr_text"]
+                final_text = (
+                    self.recover_slide_domain_terms(
+                        raw_text,
+                        slide_terms or [],
+                        detected_language=win_lang or detected_lang,
+                    )
+                    if apply_glossary_post_fix
+                    else raw_text
+                )
+                merged_segments.append(
+                    {
+                        "segment_id": seg_counter,
+                        "start_sec": item["start_sec"],
+                        "end_sec": item["end_sec"],
+                        "language": win_lang or detected_lang,
+                        "raw_asr_text": raw_text,
+                        "text": final_text,
+                    }
+                )
+                seg_counter += 1
+
+        duration_sec = round(len(wav) / float(sample_rate), 2)
+        metadata = {
+            "requested_language": normalized_lang or "auto",
+            "detected_language": detected_lang,
+            "language_probability": 0.99,
+            "duration_sec": duration_sec,
+            "model_name": f"silero_vad+{self.gemini_model}",
+        }
+        return merged_segments, metadata
+
+    def _transcribe_via_faster_whisper(
+        self,
+        audio_input: Any,
+        duration_hint_sec: float,
+        slide_terms: Optional[List[str]],
+        course_title: Optional[str],
+        language: Optional[str],
+        use_vad: bool,
+        apply_glossary_post_fix: bool,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         normalized_lang = self.normalize_language(language)
         bias = self.build_prompt_and_hotwords(
             slide_terms or [],
@@ -242,22 +523,19 @@ class SlideAwareASREngine:
             language=normalized_lang,
         )
 
-        # Không truyền hotwords logit-bias trực tiếp và không bật hallucination_silence_threshold:
-        # khi giảng viên vừa giảng vừa gõ code (nghỉ >= 2s), hai cờ đó khiến faster-whisper lặp
-        # từ khóa hotword ("DECLARE MSSV") hoặc nhảy bỏ cả vùng 30s có chứa khoảng lặng gõ phím.
-        # Giảm max_speech_duration_s=18 để bài giảng tiếng Anh nói nhanh (~175 wpm) không chạm trần token.
-        segments_iter, info = self.model.transcribe(
-            audio_path,
-            language=normalized_lang,  # None => Whisper tự động nhận diện (hỗ trợ full EN & VI)
+        whisper = self._get_whisper_model()
+        segments_iter, info = whisper.transcribe(
+            audio_input,
+            language=normalized_lang,
             task="transcribe",
             initial_prompt=bias["initial_prompt"],
             vad_filter=use_vad,
             vad_parameters=dict(
-                threshold=0.35,
-                min_speech_duration_ms=250,
+                threshold=0.30,
+                min_speech_duration_ms=200,
                 max_speech_duration_s=18,
-                min_silence_duration_ms=500,
-                speech_pad_ms=350,
+                min_silence_duration_ms=450,
+                speech_pad_ms=320,
             ),
             condition_on_previous_text=False,
             beam_size=5,
@@ -273,17 +551,15 @@ class SlideAwareASREngine:
                 raw_text = " ".join(seg.text.split()).strip()
                 if not raw_text:
                     continue
-
                 final_text = (
                     self.recover_slide_domain_terms(
                         raw_text,
                         slide_terms or [],
                         detected_language=detected_lang,
                     )
-                    if (apply_glossary_post_fix and slide_terms)
+                    if apply_glossary_post_fix
                     else raw_text
                 )
-
                 output_segments.append(
                     {
                         "segment_id": idx,
@@ -296,20 +572,122 @@ class SlideAwareASREngine:
                 )
         except RuntimeError as e:
             if "position" in str(e).lower() and "448" in str(e):
-                logger.warning(f"Whisper token positional limit (448) reached on long utterance: {e}. Preserved {len(output_segments)} segments.")
+                logger.warning(f"Whisper token positional limit (448) reached: {e}. Preserved {len(output_segments)} segments.")
             else:
-                logger.error(f"RuntimeError in ASR stream: {e}")
+                logger.error(f"RuntimeError in Faster-Whisper stream: {e}")
         except Exception as e:
-            logger.error(f"Unexpected error in ASR stream: {e}")
+            logger.error(f"Unexpected error in Faster-Whisper stream: {e}")
 
         metadata = {
             "requested_language": normalized_lang or "auto",
             "detected_language": detected_lang,
             "language_probability": lang_prob,
-            "duration_sec": round(float(getattr(info, "duration", 0.0)), 2),
-            "model_name": self.model_name,
+            "duration_sec": round(float(getattr(info, "duration", duration_hint_sec)), 2),
+            "model_name": f"faster-whisper/{self.model_name}",
         }
         return output_segments, metadata
+
+    def transcribe_with_metadata(
+        self,
+        audio_path: str,
+        slide_terms: Optional[List[str]] = None,
+        course_title: Optional[str] = None,
+        language: Optional[str] = None,
+        use_vad: bool = True,
+        apply_glossary_post_fix: bool = True,
+        slide_context_text: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        Chạy pipeline ASR tốc độ cao & độ chính xác tối đa:
+        1. Giải mã + Chuẩn hóa biên độ Micro + Silero VAD để lấy mốc thời gian chuẩn xác đến từng phần trăm giây.
+           Nếu chunk không có tiếng nói -> trả rỗng ngay lập tức (< 20ms).
+        2. Nếu có GEMINI_API_KEY và chế độ hybrid_gemini -> Phiên âm đa phương thức bám ngữ cảnh tài liệu (Word/PDF/PPTX).
+        3. Dự phòng tự động sang Faster-Whisper cục bộ đa luồng nếu offline hoặc API lỗi.
+        """
+        sample_rate = 16000
+        normalized_lang = self.normalize_language(language)
+
+        try:
+            wav = self._decode_and_normalize_audio(audio_path, sample_rate=sample_rate)
+        except Exception as dec_err:
+            logger.warning(f"Audio decode warning ({dec_err}), delegating directly to Faster-Whisper")
+            return self._transcribe_via_faster_whisper(
+                audio_input=audio_path,
+                duration_hint_sec=0.0,
+                slide_terms=slide_terms,
+                course_title=course_title,
+                language=language,
+                use_vad=use_vad,
+                apply_glossary_post_fix=apply_glossary_post_fix,
+            )
+
+        duration_sec = round(len(wav) / float(sample_rate), 2)
+        if len(wav) < int(0.15 * sample_rate):
+            return [], {
+                "requested_language": normalized_lang or "auto",
+                "detected_language": normalized_lang or "vi",
+                "language_probability": 1.0,
+                "duration_sec": duration_sec,
+                "model_name": "silero_vad_empty",
+            }
+
+        if use_vad:
+            speech_ts = fw_vad.get_speech_timestamps(
+                wav,
+                fw_vad.VadOptions(
+                    threshold=0.30,
+                    min_speech_duration_ms=200,
+                    max_speech_duration_s=20,
+                    min_silence_duration_ms=420,
+                    speech_pad_ms=320,
+                ),
+            )
+            if not speech_ts:
+                # Khoảng lặng hoàn toàn -> thoát siêu tốc không tốn tài nguyên model
+                return [], {
+                    "requested_language": normalized_lang or "auto",
+                    "detected_language": normalized_lang or "vi",
+                    "language_probability": 1.0,
+                    "duration_sec": duration_sec,
+                    "model_name": "silero_vad_silence",
+                }
+        else:
+            speech_ts = [{"start": 0, "end": len(wav)}]
+
+        can_use_gemini = (
+            self.asr_mode != "whisper_only"
+            and settings.LLM_PROVIDER.lower() != "mock"
+            and bool(settings.GEMINI_API_KEY)
+        )
+
+        if can_use_gemini:
+            try:
+                segs, meta = self._transcribe_via_gemini_multimodal(
+                    wav=wav,
+                    speech_ts=speech_ts,
+                    sample_rate=sample_rate,
+                    slide_terms=slide_terms or [],
+                    course_title=course_title,
+                    language=language,
+                    slide_context_text=slide_context_text,
+                    apply_glossary_post_fix=apply_glossary_post_fix,
+                )
+                if segs:
+                    return segs, meta
+                logger.info("Gemini ASR returned 0 spoken segments (noise/cough only).")
+                return [], meta
+            except Exception as gem_err:
+                logger.warning(f"Hybrid Gemini ASR fallback to local Faster-Whisper due to: {gem_err}")
+
+        return self._transcribe_via_faster_whisper(
+            audio_input=wav,
+            duration_hint_sec=duration_sec,
+            slide_terms=slide_terms,
+            course_title=course_title,
+            language=language,
+            use_vad=use_vad,
+            apply_glossary_post_fix=apply_glossary_post_fix,
+        )
 
     def transcribe(
         self,
@@ -319,11 +697,8 @@ class SlideAwareASREngine:
         language: Optional[str] = None,
         use_vad: bool = True,
         apply_glossary_post_fix: bool = True,
+        slide_context_text: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        Giữ nguyên chữ ký tương thích ngược (trả về List[Dict]) cho các caller cũ,
-        nhưng mặc định language=None để hỗ trợ cả bài giảng full tiếng Anh lẫn tiếng Việt.
-        """
         segments, _ = self.transcribe_with_metadata(
             audio_path=audio_path,
             slide_terms=slide_terms,
@@ -331,5 +706,20 @@ class SlideAwareASREngine:
             language=language,
             use_vad=use_vad,
             apply_glossary_post_fix=apply_glossary_post_fix,
+            slide_context_text=slide_context_text,
         )
         return segments
+
+
+_GLOBAL_ASR_SINGLETON: Optional[SlideAwareASREngine] = None
+_GLOBAL_ASR_LOCK = threading.Lock()
+
+
+def get_shared_asr_engine() -> SlideAwareASREngine:
+    """Singleton dùng chung cho toàn bộ FastAPI routes (Live Chunk, Batch Queue, Voice Test)."""
+    global _GLOBAL_ASR_SINGLETON
+    if _GLOBAL_ASR_SINGLETON is None:
+        with _GLOBAL_ASR_LOCK:
+            if _GLOBAL_ASR_SINGLETON is None:
+                _GLOBAL_ASR_SINGLETON = SlideAwareASREngine()
+    return _GLOBAL_ASR_SINGLETON

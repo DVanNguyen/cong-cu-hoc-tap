@@ -3,7 +3,7 @@ package com.studyai.data.model
 import com.google.gson.annotations.SerializedName
 
 // ============================================================================
-// 1. DTO CHO MÔN HỌC (COURSES)
+// 1. MÔN HỌC (COURSES)
 // ============================================================================
 data class CoursesResponse(
     val courses: List<CourseItemDto>
@@ -16,6 +16,7 @@ data class CourseItemDto(
     val lecturer: String? = "",
     @SerializedName("slide_count") val slideCount: Int = 0,
     @SerializedName("lecture_count") val lectureCount: Int = 0,
+    @SerializedName("quiz_count") val quizCount: Int = 0,
     @SerializedName("created_at") val createdAt: String? = null
 )
 
@@ -26,7 +27,7 @@ data class CourseCreateUpdateRequest(
 )
 
 // ============================================================================
-// 2. DTO CHO KHO LƯU TRỮ SLIDE THEO MÔN (SLIDE VAULT)
+// 2. KHO LƯU TRỮ TÀI LIỆU / SLIDE THEO MÔN (SLIDE VAULT)
 // ============================================================================
 data class SlideVaultResponse(
     @SerializedName("course_id") val courseId: Long,
@@ -57,21 +58,8 @@ data class VaultUploadResponse(
 )
 
 // ============================================================================
-// 3. DTO CHO BÀI GIẢNG VỞ GHI CHÉP INLINE & LIVE FOLLOW
+// 3. VỞ GHI CHÉP INLINE & BÀI GIẢNG
 // ============================================================================
-data class StartLiveLectureRequest(
-    @SerializedName("course_id") val courseId: Long,
-    @SerializedName("vault_slide_id") val vaultSlideId: Long,
-    val title: String? = null,
-    val language: String? = "auto"
-)
-
-data class StartLiveLectureResponse(
-    @SerializedName("lecture_id") val lectureId: Long,
-    val title: String,
-    val pages: List<AnnotatedSlidePageDto>
-)
-
 data class AnnotatedSlidePageDto(
     val pageNumber: Int,
     val slideTitle: String,
@@ -103,44 +91,7 @@ data class InlineConceptHighlightDto(
     val term: String,
     val sourceType: String, // "PREVIOUS_LECTURE" | "ACADEMIC_INTERNET"
     val sourceLabel: String,
-    val explanation: String,
-    @SerializedName("course_context_id") val courseContextId: Long? = null,
-    @SerializedName("alternative_contexts") val alternativeContexts: List<Any>? = null
-)
-
-data class LiveChunkResponse(
-    @SerializedName("matched_slide_page") val matchedSlidePage: Int?,
-    @SerializedName("matched_block_id") val matchedBlockId: String?,
-    val action: String, // "highlight_only" | "attach_inline_note" | "general_note"
-    @SerializedName("inline_note") val inlineNote: InlineNoteDto? = null,
-    @SerializedName("new_highlights") val newHighlights: List<InlineConceptHighlightDto>? = null,
-    @SerializedName("jumped_non_linear") val jumpedNonLinear: Boolean = false,
-    val transcript: String? = null
-)
-
-data class InlineNoteDto(
-    val id: String? = null,
-    @SerializedName("explanation_text") val explanationText: String,
-    @SerializedName("raw_transcript") val rawTranscript: String? = null,
-    @SerializedName("timestamp_start_sec") val timestampStartSec: Float = 0f,
-    @SerializedName("timestamp_end_sec") val timestampEndSec: Float = 0f,
-    @SerializedName("novelty_score") val noveltyScore: Float = 0.8f,
-    @SerializedName("jumped_non_linear") val jumpedNonLinear: Boolean = false,
-    val category: String? = "core_explanation"
-)
-
-data class FinishLiveLectureRequest(
-    @SerializedName("refine_full_lecture") val refineFullLecture: Boolean = false
-)
-
-data class FinishLiveLectureResponse(
-    @SerializedName("lecture_id") val lectureId: Long = 0L,
-    val status: String = "completed",
-    @SerializedName("audio_ready") val audioReady: Boolean = false,
-    @SerializedName("audio_url") val audioUrl: String? = null,
-    @SerializedName("chunks_merged") val chunksMerged: Int = 0,
-    @SerializedName("duration_sec") val durationSec: Int = 0,
-    @SerializedName("refined_queued") val refinedQueued: Boolean = false
+    val explanation: String
 )
 
 data class ToggleConfusedResponse(
@@ -151,183 +102,7 @@ data class ToggleConfusedResponse(
 data class LectureInlineNotesResponse(
     @SerializedName("lecture_id") val lectureId: Long,
     val title: String,
-    val pages: List<AnnotatedSlidePageDto>,
-    @SerializedName("general_notes") val generalNotes: List<GeneralNoteDto>? = null
-)
-
-data class GeneralNoteDto(
-    val id: String,
-    val explanationText: String,
-    val timestampSec: Float = 0f
-)
-
-data class SelectContextRequest(
-    @SerializedName("course_context_id") val courseContextId: Long
-)
-
-data class SelectContextResponse(
-    val id: Long,
-    @SerializedName("course_context_id") val courseContextId: Long,
-    val status: String
-)
-
-// ============================================================================
-// 4. DTO CHO CÁC MÀN HÌNH HIỆN HỮU (WORKSPACE, GRAPH, DICTIONARY, DASHBOARD)
-// ============================================================================
-data class LectureWorkspaceResponse(
-    val lecture: Map<String, Any?>,
-    val slides: List<SlideWorkspaceDto>
-)
-
-data class SlideWorkspaceDto(
-    val id: Long,
-    @SerializedName("slide_number") val slideNumber: Int,
-    @SerializedName("extracted_text") val extractedText: String,
-    @SerializedName("image_url") val imageUrl: String?,
-    @SerializedName("terms_json") val termsJson: List<String>,
-    @SerializedName("start_time_sec") val startTimeSec: Float,
-    @SerializedName("end_time_sec") val endTimeSec: Float,
-    @SerializedName("confidence_score") val confidenceScore: Float,
-    val notes: List<WorkspaceNoteDto>,
-    @SerializedName("cross_chapter_links") val crossChapterLinks: List<CrossChapterLinkDto>? = emptyList()
-)
-
-data class CrossChapterLinkDto(
-    @SerializedName("concept_id") val conceptId: Long,
-    @SerializedName("concept_name_vi") val conceptNameVi: String,
-    @SerializedName("concept_name_en") val conceptNameEn: String,
-    @SerializedName("link_direction") val linkDirection: String,
-    @SerializedName("target_lecture_id") val targetLectureId: Int,
-    @SerializedName("target_lecture_order") val targetLectureOrder: Int,
-    @SerializedName("target_lecture_title") val targetLectureTitle: String,
-    @SerializedName("target_slide_number") val targetSlideNumber: Int,
-    @SerializedName("target_timestamp_sec") val targetTimestampSec: Float,
-    @SerializedName("badge_text") val badgeText: String
-)
-
-data class ExternalReferenceDto(
-    val id: Long,
-    val title: String,
-    val url: String,
-    @SerializedName("source_provider") val sourceProvider: String,
-    @SerializedName("domain_name") val domainName: String,
-    @SerializedName("snippet_summary") val snippetSummary: String,
-    @SerializedName("final_rank_score") val finalRankScore: Float,
-    @SerializedName("citation_badge") val citationBadge: String
-)
-
-data class DictionaryEntryDetailResponse(
-    @SerializedName("concept_id") val conceptId: Long,
-    @SerializedName("canonical_name_vi") val canonicalNameVi: String,
-    @SerializedName("canonical_name_en") val canonicalNameEn: String,
-    @SerializedName("abstractness_score") val abstractnessScore: Float,
-    @SerializedName("slide_skeleton_context") val slideSkeletonContext: String?,
-    @SerializedName("lecturer_oral_explanation") val lecturerOralExplanation: String?,
-    @SerializedName("ai_deep_explanation") val aiDeepExplanation: String?,
-    @SerializedName("intuition_example") val intuitionExample: String?,
-    @SerializedName("cross_chapter_links") val crossChapterLinks: List<CrossChapterLinkDto> = emptyList(),
-    @SerializedName("external_references") val externalReferences: List<ExternalReferenceDto> = emptyList()
-)
-
-data class CourseDictionaryItemDto(
-    val id: Long,
-    @SerializedName("canonical_name_vi") val canonicalNameVi: String,
-    @SerializedName("canonical_name_en") val canonicalNameEn: String,
-    val aliases: List<String>?,
-    @SerializedName("definition_summary") val definitionSummary: String?,
-    @SerializedName("abstractness_score") val abstractnessScore: Float,
-    @SerializedName("ai_deep_explanation") val aiDeepExplanation: String?,
-    @SerializedName("intuition_example") val intuitionExample: String?,
-    @SerializedName("first_introduced_lecture_id") val firstIntroducedLectureId: Int?,
-    @SerializedName("first_introduced_slide_no") val firstIntroducedSlideNo: Int?,
-    @SerializedName("references_count") val referencesCount: Int
-)
-
-data class CourseDictionaryListResponse(
-    @SerializedName("course_id") val courseId: Long,
-    @SerializedName("total_entries") val totalEntries: Int,
-    @SerializedName("dictionary_list") val dictionaryList: List<CourseDictionaryItemDto>
-)
-
-data class WorkspaceNoteDto(
-    val id: Long,
-    @SerializedName("slide_id") val slideId: Long,
-    @SerializedName("bullet_point") val bulletPoint: String,
-    @SerializedName("novelty_score") val noveltyScore: Float?,
-    @SerializedName("is_instructor_oral_only") val isInstructorOralOnly: Boolean,
-    @SerializedName("summary_type") val summaryType: String?,
-    @SerializedName("verbatim_quote") val verbatimQuote: String?,
-    @SerializedName("similarity_ratio") val similarityRatio: Float?,
-    @SerializedName("start_time_sec") val startTimeSec: Float,
-    @SerializedName("end_time_sec") val endTimeSec: Float
-)
-
-data class CourseKnowledgeGraphResponse(
-    @SerializedName("course_id") val courseId: Long,
-    @SerializedName("total_concepts") val totalConcepts: Int,
-    @SerializedName("total_relations") val totalRelations: Int,
-    @SerializedName("violations_count") val violationsCount: Int,
-    val concepts: List<KnowledgeConceptDto>,
-    val relations: List<KnowledgeRelationDto>
-)
-
-data class KnowledgeConceptDto(
-    val id: Long,
-    @SerializedName("course_id") val courseId: Long,
-    @SerializedName("canonical_name_vi") val canonicalNameVi: String,
-    @SerializedName("canonical_name_en") val canonicalNameEn: String,
-    @SerializedName("aliases_json") val aliasesJson: List<String>,
-    @SerializedName("first_introduced_lecture_id") val firstIntroducedLectureId: Int,
-    @SerializedName("first_introduced_slide_no") val firstIntroducedSlideNo: Int,
-    @SerializedName("defined_order_index") val definedOrderIndex: Int,
-    @SerializedName("definition_summary") val definitionSummary: String,
-    @SerializedName("is_used_before_defined") val isUsedBeforeDefined: Boolean
-)
-
-data class KnowledgeRelationDto(
-    val id: Long,
-    @SerializedName("source_concept_id") val sourceConceptId: Long,
-    @SerializedName("target_concept_id") val targetConceptId: Long,
-    @SerializedName("relation_type") val relationType: String,
-    val weight: Float,
-    @SerializedName("evidence_quote") val evidenceQuote: String,
-    @SerializedName("is_used_before_defined_violation") val isUsedBeforeDefinedViolation: Boolean
-)
-
-data class TasksDashboardResponse(
-    @SerializedName("course_id") val courseId: Long,
-    val summary: TasksSummaryDto,
-    val tasks: List<DashboardTaskDto>
-)
-
-data class TasksSummaryDto(
-    @SerializedName("critical_count") val criticalCount: Int,
-    @SerializedName("high_count") val highCount: Int,
-    @SerializedName("total_active") val totalActive: Int
-)
-
-data class DashboardTaskDto(
-    val id: String,
-    @SerializedName("course_id") val courseId: Long,
-    val title: String,
-    val description: String,
-    @SerializedName("due_at") val dueAt: String?,
-    @SerializedName("due_date") val dueDate: Long?,
-    @SerializedName("urgency_score") val urgencyScore: Float,
-    @SerializedName("priority_level") val priorityLevel: String,
-    @SerializedName("estimated_effort_hours") val estimatedEffortHours: Float,
-    val status: String,
-    @SerializedName("source_type") val sourceType: String,
-    @SerializedName("sender_name") val senderName: String,
-    @SerializedName("evidence_quote") val evidenceQuote: String,
-    val milestones: List<DashboardMilestoneDto>
-)
-
-data class DashboardMilestoneDto(
-    val id: Long,
-    @SerializedName("milestone_title") val milestoneTitle: String,
-    @SerializedName("target_date") val targetDate: String,
-    @SerializedName("is_completed") val isCompleted: Boolean
+    val pages: List<AnnotatedSlidePageDto>
 )
 
 data class CourseLecturesResponse(
@@ -338,9 +113,9 @@ data class CourseLecturesResponse(
 data class LectureItemDto(
     val id: Long,
     val title: String,
-    @SerializedName("total_duration_sec") val totalDurationSec: Float,
-    val status: String,
-    @SerializedName("slide_count") val slideCount: Int
+    @SerializedName("total_duration_sec") val totalDurationSec: Float = 0f,
+    val status: String = "completed",
+    @SerializedName("slide_count") val slideCount: Int = 0
 )
 
 data class LectureUploadResponse(
@@ -356,56 +131,6 @@ data class LectureStatusResponse(
     @SerializedName("error_message") val errorMessage: String? = null
 )
 
-data class VoiceNoteItemDto(
-    @SerializedName("category") val category: String = "core_concept",
-    @SerializedName("headline") val headline: String = "",
-    @SerializedName("content") val content: String = "",
-    @SerializedName("timestamp_label") val timestampLabel: String = "00:00",
-    @SerializedName("start_time_sec") val startTimeSec: Float = 0f,
-    @SerializedName("end_time_sec") val endTimeSec: Float = 0f,
-    @SerializedName("evidence_quote") val evidenceQuote: String = ""
-)
-
-data class TechnicalTermDto(
-    @SerializedName("term") val term: String = "",
-    @SerializedName("explanation") val explanation: String = ""
-)
-
-data class VoiceNotesTestResponse(
-    @SerializedName("status") val status: String = "success",
-    @SerializedName("title") val title: String = "",
-    @SerializedName("duration_sec") val durationSec: Float = 0f,
-    @SerializedName("summary") val summary: String = "",
-    @SerializedName("key_points") val keyPoints: List<VoiceNoteItemDto> = emptyList(),
-    @SerializedName("technical_terms") val technicalTerms: List<TechnicalTermDto> = emptyList(),
-    @SerializedName("action_items_or_tips") val actionItemsOrTips: List<String> = emptyList(),
-    @SerializedName("markdown_notes") val markdownNotes: String = ""
-)
-
-data class VoiceprintEnrollResponse(
-    @SerializedName("status") val status: String = "success",
-    @SerializedName("voiceprint_id") val voiceprintId: Long = 0L,
-    @SerializedName("course_id") val courseId: Long = 0L,
-    @SerializedName("lecturer_name") val lecturerName: String = "",
-    @SerializedName("duration_sec") val durationSec: Float? = null,
-    @SerializedName("embedding_dim") val embeddingDim: Int = 192,
-    @SerializedName("cosine_threshold") val cosineThreshold: Float = 0.38f,
-    @SerializedName("message") val message: String = ""
-)
-
-data class VoiceprintStatusResponse(
-    @SerializedName("has_voiceprint") val hasVoiceprint: Boolean = false,
-    @SerializedName("voiceprint_id") val voiceprintId: Long? = null,
-    @SerializedName("course_id") val courseId: Long = 0L,
-    @SerializedName("lecturer_name") val lecturerName: String? = null,
-    @SerializedName("embedding_dim") val embeddingDim: Int = 0,
-    @SerializedName("cosine_threshold") val cosineThreshold: Float = 0.38f,
-    @SerializedName("created_at") val createdAt: String? = null
-)
-
-// ============================================================================
-// 5. DTO CHO CHỈNH SỬA / XÓA GHI CHÚ INLINE (TUẦN 4)
-// ============================================================================
 data class UpdateInlineNoteRequest(
     @SerializedName("explanation_text") val explanationText: String
 )
@@ -424,7 +149,7 @@ data class DeleteInlineNoteResponse(
 )
 
 // ============================================================================
-// 6. DTO CHO MINDMAP TRI THỨC 3 CẤP (MÀN HÌNH 3)
+// 4. MINDMAP TRI THỨC 3 CẤP
 // ============================================================================
 data class CourseMindmapResponse(
     @SerializedName("course_id") val courseId: Long = 0L,
@@ -445,7 +170,7 @@ data class MindmapBranchDto(
 data class MindmapLeafDto(
     val id: String = "",
     val title: String = "",
-    @SerializedName("slide_ref") val slideRef: String = "Slide 1",
+    @SerializedName("slide_ref") val slideRef: String = "Trang 1",
     @SerializedName("lecture_id") val lectureId: Long = 0L,
     @SerializedName("slide_number") val slideNumber: Int = 1,
     @SerializedName("timestamp_sec") val timestampSec: Int = 0,
@@ -464,7 +189,7 @@ data class MindmapMasteryResponse(
 )
 
 // ============================================================================
-// 7. DTO CHO TỪ ĐIỂN SỐNG TOÀN TRÌNH (MÀN HÌNH 4 & SELECTION LOOKUP)
+// 5. TỪ ĐIỂN SỐNG THEO NGỮ CẢNH
 // ============================================================================
 data class LivingLookupRequestDto(
     @SerializedName("course_id") val courseId: Long? = null,
@@ -537,3 +262,90 @@ data class ToggleLivingMasteryResponseDto(
     @SerializedName("is_new") val isNew: Boolean = false,
 )
 
+// ============================================================================
+// 6. FEYNMAN VOICE CHECK (TỰ GIẢNG LẠI & VẤN ĐÁP BẰNG GIỌNG NÓI)
+// ============================================================================
+data class FeynmanCorrectPointDto(
+    val headline: String = "",
+    val explanation: String = "",
+    @SerializedName("student_quote") val studentQuote: String = "",
+)
+
+data class FeynmanGapPointDto(
+    @SerializedName("issue_type") val issueType: String = "missing", // "missing" | "misconception"
+    val headline: String = "",
+    val correction: String = "",
+)
+
+data class FeynmanEvalResponseDto(
+    val status: String = "success",
+    @SerializedName("document_title") val documentTitle: String = "",
+    @SerializedName("student_transcript") val studentTranscript: String = "",
+    @SerializedName("duration_sec") val durationSec: Float = 0f,
+    @SerializedName("mastery_score") val masteryScore: Int = 0,
+    @SerializedName("verdict_title") val verdictTitle: String = "",
+    @SerializedName("overall_feedback") val overallFeedback: String = "",
+    @SerializedName("correct_points") val correctPoints: List<FeynmanCorrectPointDto> = emptyList(),
+    @SerializedName("gaps_or_misconceptions") val gapsOrMisconceptions: List<FeynmanGapPointDto> = emptyList(),
+    @SerializedName("socratic_question") val socraticQuestion: String = "",
+    @SerializedName("socratic_hint_answer") val socraticHintAnswer: String = "",
+)
+
+// ============================================================================
+// 7. KHO ĐỀ TRẮC NGHIỆM ÔN TẬP THEO MÔN HỌC (COURSE QUIZ BANK)
+// ============================================================================
+data class GenerateQuizRequestDto(
+    @SerializedName("question_count") val questionCount: Int = 5,
+)
+
+data class QuizQuestionDto(
+    val id: Long = 0L,
+    @SerializedName("order_index") val orderIndex: Int = 1,
+    @SerializedName("question_text") val questionText: String = "",
+    val options: List<String> = emptyList(),
+    @SerializedName("correct_index") val correctIndex: Int = 0,
+    val explanation: String = "",
+    @SerializedName("slide_number") val slideNumber: Int? = null,
+    @SerializedName("difficulty_tag") val difficultyTag: String = "core",
+    @SerializedName("last_selected_index") val lastSelectedIndex: Int? = null,
+    @SerializedName("is_last_correct") val isLastCorrect: Boolean? = null,
+)
+
+data class CourseQuizDto(
+    val id: Long = 0L,
+    @SerializedName("course_id") val courseId: Long = 0L,
+    @SerializedName("lecture_id") val lectureId: Long? = null,
+    @SerializedName("lecture_title") val lectureTitle: String? = null,
+    val title: String = "",
+    @SerializedName("source_label") val sourceLabel: String = "",
+    @SerializedName("question_count") val questionCount: Int = 0,
+    @SerializedName("attempt_count") val attemptCount: Int = 0,
+    @SerializedName("last_score_percent") val lastScorePercent: Int? = null,
+    @SerializedName("best_score_percent") val bestScorePercent: Int? = null,
+    @SerializedName("last_correct_count") val lastCorrectCount: Int? = null,
+    @SerializedName("last_attempted_at") val lastAttemptedAt: String? = null,
+    @SerializedName("created_at") val createdAt: String? = null,
+    val questions: List<QuizQuestionDto> = emptyList(),
+)
+
+data class CourseQuizzesResponseDto(
+    @SerializedName("course_id") val courseId: Long = 0L,
+    val quizzes: List<CourseQuizDto> = emptyList(),
+)
+
+data class QuizAnswerInputDto(
+    @SerializedName("question_id") val questionId: Long,
+    @SerializedName("selected_index") val selectedIndex: Int,
+)
+
+data class SubmitQuizRequestDto(
+    val answers: List<QuizAnswerInputDto>,
+)
+
+data class SubmitQuizResponseDto(
+    val quiz: CourseQuizDto,
+    @SerializedName("correct_count") val correctCount: Int = 0,
+    @SerializedName("total_count") val totalCount: Int = 0,
+    @SerializedName("score_percent") val scorePercent: Int = 0,
+    @SerializedName("mindmap_updated") val mindmapUpdated: Boolean = false,
+)

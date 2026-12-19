@@ -68,16 +68,27 @@ def _fuzzy_similarity(text1: str, text2: str) -> float:
 
 
 def split_slide_into_blocks(slide_page: int, slide_raw_text: str) -> List[SlideBlock]:
-    """Tách nội dung thô của 1 trang slide thành các khối (heading, bullet, công thức)."""
+    """Tách nội dung thô của 1 trang slide / phần tài liệu Word thành các khối (heading, bullet, formula, code)."""
     blocks: List[SlideBlock] = []
     lines = [ln.strip() for ln in slide_raw_text.splitlines() if ln.strip()]
+    formula_markers = (
+        "=", "∑", "∫", "√", "Δ", "±", "≤", "≥", "≠", "≈", "∞", "^", "²", "³",
+        "p(x)", "f(x)", "g(x)", "lim", "log", "->", "⇒", "⇔",
+    )
+    code_prefixes = (
+        "declare ", "select ", "insert ", "update ", "delete ", "create ", "set @", "print ",
+        "def ", "class ", "return ", "for ", "while ", "if (", "if(",
+    )
     for idx, line in enumerate(lines, start=1):
         clean = re.sub(r"^[•\-\*\u2022\u25cf\s]+", "", line).strip()
         if not clean:
             continue
-        if idx == 1 and len(clean) < 70:
+        lower_clean = clean.lower()
+        if idx == 1 and len(clean) < 85 and not any(sym in clean for sym in ("=", "∑", "∫", "√")):
             kind = "heading"
-        elif any(sym in clean for sym in ("=", "∑", "∫", "p(x)", "f(x)", "->")):
+        elif any(lower_clean.startswith(cp) for cp in code_prefixes):
+            kind = "code"
+        elif any(sym in clean for sym in formula_markers):
             kind = "formula"
         else:
             kind = "bullet"

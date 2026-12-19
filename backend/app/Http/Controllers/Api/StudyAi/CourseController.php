@@ -5,25 +5,19 @@ namespace App\Http\Controllers\Api\StudyAi;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 class CourseController extends Controller
 {
     /**
      * GET /api/v1/courses
      */
-    public function index(Request $request)
+    public function index()
     {
-        $userId = $request->query('user_id');
-
-        $query = DB::table('courses')
+        $courses = DB::table('courses')
             ->select('id', 'name', 'code', 'lecturer', 'description', 'created_at', 'updated_at')
-            ->orderBy('id', 'asc');
-
-        if ($userId) {
-            $query->where('user_id', $userId);
-        }
-
-        $courses = $query->get();
+            ->orderBy('id', 'asc')
+            ->get();
 
         $lectureCounts = DB::table('lectures')
             ->select('course_id', DB::raw('count(*) as count'))
@@ -35,7 +29,14 @@ class CourseController extends Controller
             ->groupBy('course_id')
             ->pluck('count', 'course_id');
 
-        $data = $courses->map(function ($c) use ($lectureCounts, $slideCounts) {
+        $quizCounts = Schema::hasTable('course_quizzes')
+            ? DB::table('course_quizzes')
+                ->select('course_id', DB::raw('count(*) as count'))
+                ->groupBy('course_id')
+                ->pluck('count', 'course_id')
+            : collect();
+
+        $data = $courses->map(function ($c) use ($lectureCounts, $slideCounts, $quizCounts) {
             return [
                 'id' => (int) $c->id,
                 'code' => (string) ($c->code ?? ''),
@@ -44,6 +45,7 @@ class CourseController extends Controller
                 'description' => (string) ($c->description ?? ''),
                 'slide_count' => (int) ($slideCounts[$c->id] ?? 0),
                 'lecture_count' => (int) ($lectureCounts[$c->id] ?? 0),
+                'quiz_count' => (int) ($quizCounts[$c->id] ?? 0),
                 'created_at' => (string) $c->created_at,
                 'updated_at' => (string) $c->updated_at,
             ];
@@ -64,21 +66,13 @@ class CourseController extends Controller
             'code' => 'nullable|string|max:50',
             'lecturer' => 'nullable|string|max:255',
             'description' => 'nullable|string',
-            'user_id' => 'nullable|integer',
         ]);
-
-        $userId = $validated['user_id'] ?? null;
-        if (!$userId) {
-            $firstUser = DB::table('users')->first();
-            $userId = $firstUser ? $firstUser->id : null;
-        }
 
         $courseId = DB::table('courses')->insertGetId([
             'name' => $validated['name'],
             'code' => $validated['code'] ?? '',
             'lecturer' => $validated['lecturer'] ?? '',
             'description' => $validated['description'] ?? '',
-            'user_id' => $userId,
             'created_at' => now(),
             'updated_at' => now(),
         ]);
@@ -92,6 +86,7 @@ class CourseController extends Controller
             'description' => (string) ($course->description ?? ''),
             'slide_count' => 0,
             'lecture_count' => 0,
+            'quiz_count' => 0,
             'created_at' => (string) $course->created_at,
             'updated_at' => (string) $course->updated_at,
         ];
@@ -128,6 +123,10 @@ class CourseController extends Controller
         $updated = DB::table('courses')->where('id', $courseId)->first();
         $lectureCount = DB::table('lectures')->where('course_id', $courseId)->count();
         $slideCount = DB::table('course_slide_vaults')->where('course_id', $courseId)->count();
+        $quizCount = Schema::hasTable('course_quizzes')
+            ? DB::table('course_quizzes')->where('course_id', $courseId)->count()
+            : 0;
+
         $payload = [
             'id' => (int) $updated->id,
             'code' => (string) ($updated->code ?? ''),
@@ -136,6 +135,7 @@ class CourseController extends Controller
             'description' => (string) ($updated->description ?? ''),
             'slide_count' => (int) $slideCount,
             'lecture_count' => (int) $lectureCount,
+            'quiz_count' => (int) $quizCount,
             'created_at' => (string) $updated->created_at,
             'updated_at' => (string) $updated->updated_at,
         ];

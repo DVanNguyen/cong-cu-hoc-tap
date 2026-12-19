@@ -9,7 +9,7 @@ import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
 
 /**
- * Custom floating TextToolbar hiển thị nút "✨ Từ điển sống" bên cạnh "Sao chép" khi bôi đen.
+ * Custom floating TextToolbar hiển thị nút "Từ điển sống" bên cạnh "Sao chép" khi bôi đen.
  */
 class LivingDictionaryTextToolbar(
     private val view: View,
@@ -32,7 +32,7 @@ class LivingDictionaryTextToolbar(
         actionMode = view.startActionMode(
             object : ActionMode.Callback2() {
                 override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-                    menu.add(0, MENU_ID_LIVING_DICT, 0, "✨ Từ điển sống")
+                    menu.add(0, MENU_ID_LIVING_DICT, 0, "Từ điển sống")
                         .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
                     if (onCopyRequested != null) {
                         menu.add(0, MENU_ID_COPY, 1, "Sao chép")

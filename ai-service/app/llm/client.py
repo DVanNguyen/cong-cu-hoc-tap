@@ -57,15 +57,18 @@ class GeminiLLMClient(BaseLLMClient):
             raise ValueError("GEMINI_API_KEY chưa được thiết lập trong .env. Không thể khởi tạo GeminiLLMClient!")
         
         from google import genai
-        self.client = genai.Client(api_key=settings.GEMINI_API_KEY)
-        self.model_name = settings.LLM_MODEL_NAME or "gemini-3.5-flash"
+        from google.genai import types
+        self.client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=20000),
+        )
+        raw_model = (settings.LLM_MODEL_NAME or "gemini-3.5-flash-lite").strip()
+        # Tự động nâng cấp các model ID cũ không còn khả dụng để không tốn vòng lặp lỗi 404
+        if raw_model in {"gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"}:
+            raw_model = "gemini-3.5-flash-lite"
+        self.model_name = raw_model
         logger.info(f"Initialized GeminiLLMClient with model: {self.model_name}")
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        reraise=True
-    )
     def generate_structured(self, prompt: str, schema: Type[T], system_instruction: str = "") -> T:
         cache_key = self._get_cache_key(prompt, schema.__name__)
         cached = self._check_cache(cache_key)
@@ -89,8 +92,9 @@ class GeminiLLMClient(BaseLLMClient):
             )
             raw_text = response.text
         except Exception as e:
-            # Fallback nếu model chính tạm thời quá tải
-            fallback_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash"]
+            logger.warning(f"Gemini model {self.model_name} failed: {e}")
+            # Fallback sang các model thế hệ mới phản hồi nhanh nếu model chính quá tải tạm thời
+            fallback_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
             success = False
             last_err = e
             for fb_m in fallback_models:

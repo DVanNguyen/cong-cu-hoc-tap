@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
@@ -53,6 +54,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.studyai.data.model.CourseQuizDto
+import com.studyai.ui.quiz.CourseQuizBankSection
 import com.studyai.ui.roadmap.CourseMindmapCard
 import com.studyai.ui.roadmap.CourseMindmapUiState
 import com.studyai.ui.roadmap.MasteryFilter
@@ -67,10 +70,11 @@ import com.studyai.ui.theme.StudyAiPalette
 enum class RoadmapViewMode {
     MINDMAP,
     LAYERED,
+    QUIZZES,
 }
 
 /**
- * Màn hình 3: Lộ Trình & Mindmap Kiến Thức (StudyAI) theo đặc tả screen3_compose_design_spec.md.
+ * Màn hình 3: Lộ Trình, Mindmap Kiến Thức & Thư Mục Đề Ôn Tập Theo Môn Học.
  */
 @Composable
 fun KnowledgeRoadmapScreen(
@@ -84,12 +88,24 @@ fun KnowledgeRoadmapScreen(
     onToggleLeafMastery: (String) -> Unit = {},
     onMarkBranchSeen: (String) -> Unit = {},
     onNavigateToLectureSlide: (lectureId: Int, slideNo: Int, timestampSec: Float) -> Unit = { _, _, _ -> },
+    courseQuizzes: List<CourseQuizDto> = emptyList(),
+    isGeneratingQuiz: Boolean = false,
+    onRequestGenerateQuiz: () -> Unit = {},
+    onOpenQuiz: (CourseQuizDto, wrongOnly: Boolean) -> Unit = { _, _ -> },
+    onDeleteQuiz: (Long) -> Unit = {},
+    selectedViewMode: RoadmapViewMode? = null,
+    onViewModeChange: ((RoadmapViewMode) -> Unit)? = null,
 ) {
     val isDark = StudyAiExtras.isDark
     val primaryText = if (isDark) StudyAiPalette.PrimaryTextDark else StudyAiPalette.PrimaryTextLight
     val surfaceSubtle = MaterialTheme.colorScheme.surfaceVariant
 
-    var viewMode by remember { mutableStateOf(RoadmapViewMode.MINDMAP) }
+    var internalViewMode by remember { mutableStateOf(RoadmapViewMode.MINDMAP) }
+    val viewMode = selectedViewMode ?: internalViewMode
+    val setViewMode: (RoadmapViewMode) -> Unit = { next ->
+        internalViewMode = next
+        onViewModeChange?.invoke(next)
+    }
     var selectedLeafRef by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val filteredBranches = remember(
@@ -172,7 +188,7 @@ fun KnowledgeRoadmapScreen(
             )
         }
 
-        // Hàng 2: Segmented Control 2 chế độ (Sơ đồ Mindmap mặc định | Lộ trình phân tầng)
+        // Hàng 2: Segmented Control 3 chế độ (Mindmap | Phân tầng | Đề ôn (N))
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = surfaceSubtle,
@@ -185,50 +201,59 @@ fun KnowledgeRoadmapScreen(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 RoadmapModeSegmentButton(
-                    text = "Sơ đồ Mindmap",
+                    text = "Mindmap",
                     selected = viewMode == RoadmapViewMode.MINDMAP,
                     primaryTextColor = primaryText,
-                    onClick = { viewMode = RoadmapViewMode.MINDMAP },
+                    onClick = { setViewMode(RoadmapViewMode.MINDMAP) },
                     modifier = Modifier.weight(1f),
                 )
                 RoadmapModeSegmentButton(
-                    text = "Lộ trình phân tầng",
+                    text = "Phân tầng",
                     selected = viewMode == RoadmapViewMode.LAYERED,
                     primaryTextColor = primaryText,
-                    onClick = { viewMode = RoadmapViewMode.LAYERED },
+                    onClick = { setViewMode(RoadmapViewMode.LAYERED) },
+                    modifier = Modifier.weight(1f),
+                )
+                RoadmapModeSegmentButton(
+                    text = if (courseQuizzes.isNotEmpty()) "Đề ôn (${courseQuizzes.size})" else "Đề ôn",
+                    selected = viewMode == RoadmapViewMode.QUIZZES,
+                    primaryTextColor = primaryText,
+                    onClick = { setViewMode(RoadmapViewMode.QUIZZES) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
 
-        // Hàng 3: 3 chip lọc gọn (KHÔNG hiển thị banner/chip cảnh báo vàng)
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp),
-        ) {
-            val filters = listOf(
-                MasteryFilter.ALL to "Tất cả",
-                MasteryFilter.MASTERED to "Đã vững",
-                MasteryFilter.REVIEW to "Cần ôn",
-            )
-            items(filters, key = { it.first.name }) { (filter, label) ->
-                val isSelected = mindmapState.selectedFilter == filter
-                Surface(
-                    onClick = { onFilterChange(filter) },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (isSelected) StudyAiPalette.PrimaryCobalt else MaterialTheme.colorScheme.surface,
-                    border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = 12.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
-                    )
+        // Hàng 3: 3 chip lọc gọn (chỉ hiển thị cho Mindmap & Phân tầng)
+        if (viewMode != RoadmapViewMode.QUIZZES) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+            ) {
+                val filters = listOf(
+                    MasteryFilter.ALL to "Tất cả",
+                    MasteryFilter.MASTERED to "Đã vững",
+                    MasteryFilter.REVIEW to "Cần ôn",
+                )
+                items(filters, key = { it.first.name }) { (filter, label) ->
+                    val isSelected = mindmapState.selectedFilter == filter
+                    Surface(
+                        onClick = { onFilterChange(filter) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isSelected) StudyAiPalette.PrimaryCobalt else MaterialTheme.colorScheme.surface,
+                        border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                        )
+                    }
                 }
             }
         }
@@ -241,7 +266,19 @@ fun KnowledgeRoadmapScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (filteredBranches.isEmpty()) {
+            if (viewMode == RoadmapViewMode.QUIZZES) {
+                item(key = "course_quiz_bank_section") {
+                    CourseQuizBankSection(
+                        courseName = mindmapState.courseName.ifBlank { courseTitle },
+                        quizzes = courseQuizzes,
+                        isGeneratingQuiz = isGeneratingQuiz,
+                        searchQuery = mindmapState.searchQuery,
+                        onRequestGenerateQuiz = onRequestGenerateQuiz,
+                        onOpenQuiz = onOpenQuiz,
+                        onDeleteQuiz = onDeleteQuiz,
+                    )
+                }
+            } else if (filteredBranches.isEmpty()) {
                 item(key = "mindmap_empty") {
                     Surface(
                         shape = RoundedCornerShape(24.dp),
@@ -272,7 +309,7 @@ fun KnowledgeRoadmapScreen(
                             )
                             Text(
                                 text = if (mindmapState.branches.isEmpty()) {
-                                    "Hãy bấm \"+ Thêm slide\" hoặc phân tích bài giảng ở tab Thu âm để StudyAI tự động dựng cây Mindmap 3 cấp."
+                                    "Hãy mở tab Tự học để tải tài liệu hoặc thêm slide bài giảng — StudyAI sẽ tự động dựng cây Mindmap 3 cấp."
                                 } else {
                                     "Chạm \"Tất cả\" hoặc xóa từ khóa tìm kiếm để xem lại toàn bộ nhánh bài giảng."
                                 },
@@ -548,13 +585,24 @@ fun MindmapNodeDetailSheet(
                         shape = RoundedCornerShape(999.dp),
                         color = tealSoft,
                     ) {
-                        Text(
-                            text = "Đã vững ✓",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = tealText,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = tealText,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "Đã vững",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tealText,
+                            )
+                        }
                     }
                 }
             }
@@ -575,7 +623,7 @@ fun MindmapNodeDetailSheet(
                     if (leaf.timestampSec > 0) {
                         val m = leaf.timestampSec / 60
                         val s = leaf.timestampSec % 60
-                        append(" • ▶ %02d:%02d".format(m, s))
+                        append(" • %02d:%02d".format(m, s))
                     }
                 }
                 Text(
@@ -619,10 +667,18 @@ fun MindmapNodeDetailSheet(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp),
+                        .height(48.dp),
                 ) {
+                    if (leaf.isMastered) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                    }
                     Text(
-                        text = if (leaf.isMastered) "Đã vững ✓" else "Đánh dấu đã vững",
+                        text = if (leaf.isMastered) "Đã vững" else "Đánh dấu đã vững",
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -638,7 +694,7 @@ fun MindmapNodeDetailSheet(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp),
+                        .height(48.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Default.PlayArrow,
@@ -671,7 +727,7 @@ private fun RoadmapModeSegmentButton(
         shape = RoundedCornerShape(12.dp),
         color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
         shadowElevation = if (selected) 1.dp else 0.dp,
-        modifier = modifier.height(38.dp),
+        modifier = modifier.height(42.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(

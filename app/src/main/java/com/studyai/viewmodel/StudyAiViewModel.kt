@@ -9,29 +9,27 @@ import android.widget.Toast
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
-import com.studyai.audio.ChunkedAudioRecorder
 import com.studyai.data.api.StudyAiApiService
 import com.studyai.data.model.*
 import com.studyai.ui.LectureLanguageMode
-import com.studyai.ui.capture.LiveFeedItemUi
-import com.studyai.ui.capture.LiveFeedKind
 import com.studyai.ui.capture.VaultSlideFileUi
 import com.studyai.ui.course.CourseUiItem
-import com.studyai.ui.dictionary.CourseDictionaryItemUi
-import com.studyai.ui.dictionary.CrossChapterLinkUiModel
-import com.studyai.ui.dictionary.ExternalReferenceUiModel
-import com.studyai.ui.dictionary.LivingDictionaryUiModel
 import com.studyai.ui.dictionary.LivingLookupResult
 import com.studyai.ui.dictionary.LivingVaultFilter
 import com.studyai.ui.dictionary.SavedLivingEntry
 import com.studyai.ui.dictionary.TrustedSourceDoc
-import com.studyai.ui.graph.ConceptEdgeUi
-import com.studyai.ui.graph.ConceptNodeUi
-import com.studyai.ui.notes.*
-import com.studyai.ui.roadmap.*
-import com.studyai.ui.tasks.MilestoneUi
-import com.studyai.ui.tasks.TaskItemUi
-import kotlinx.coroutines.Job
+import com.studyai.ui.notes.AnnotatedSlidePageUi
+import com.studyai.ui.notes.ChapterUiModel
+import com.studyai.ui.notes.HighlightSourceType
+import com.studyai.ui.notes.InlineConceptHighlight
+import com.studyai.ui.notes.InlineLecturerNote
+import com.studyai.ui.notes.SlideDocumentBlockUi
+import com.studyai.ui.roadmap.BranchTone
+import com.studyai.ui.roadmap.CourseMindmapUiState
+import com.studyai.ui.roadmap.MasteryFilter
+import com.studyai.ui.roadmap.MindmapBranch
+import com.studyai.ui.roadmap.MindmapLeafNode
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,13 +46,18 @@ private data class LectureOfflineCachePayload(
     val lectureId: Long,
     val title: String,
     val inlineNotes: LectureInlineNotesResponse? = null,
-    val workspace: LectureWorkspaceResponse? = null,
     val cachedAtMs: Long = System.currentTimeMillis(),
 )
 
 private data class LivingDictionaryCachePayload(
     val courseId: Long,
     val entries: List<SavedLivingEntry> = emptyList(),
+    val cachedAtMs: Long = System.currentTimeMillis(),
+)
+
+private data class CourseQuizzesCachePayload(
+    val courseId: Long,
+    val quizzes: List<CourseQuizDto> = emptyList(),
     val cachedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -72,76 +75,38 @@ class StudyAiViewModel(
     private val _isOfflineMode = MutableStateFlow(false)
     val isOfflineMode: StateFlow<Boolean> = _isOfflineMode.asStateFlow()
 
-    // =========================================================================
-    // 1. Quản lý Môn học (Courses)
-    // =========================================================================
-    private val _courses = MutableStateFlow<List<CourseUiItem>>(emptyList())
-    val courses: StateFlow<List<CourseUiItem>> = _courses.asStateFlow()
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
-    private val _selectedCourseId = MutableStateFlow(1L)
-    val selectedCourseId: StateFlow<Long> = _selectedCourseId.asStateFlow()
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    // =========================================================================
-    // 2. Kho lưu trữ Slide theo Môn (Slide Vault)
-    // =========================================================================
-    private val _slideVault = MutableStateFlow<List<VaultSlideFileUi>>(emptyList())
-    val slideVault: StateFlow<List<VaultSlideFileUi>> = _slideVault.asStateFlow()
-
-    // =========================================================================
-    // 3. Vở ghi chép Inline & Live Following
-    // =========================================================================
-    private val _inlinePages = MutableStateFlow<List<AnnotatedSlidePageUi>>(emptyList())
-    val inlinePages: StateFlow<List<AnnotatedSlidePageUi>> = _inlinePages.asStateFlow()
-
-    private val _generalNotes = MutableStateFlow<List<GeneralNoteDto>>(emptyList())
-    val generalNotes: StateFlow<List<GeneralNoteDto>> = _generalNotes.asStateFlow()
-
-    private val _activeSpokenBlockId = MutableStateFlow<String?>(null)
-    val activeSpokenBlockId: StateFlow<String?> = _activeSpokenBlockId.asStateFlow()
-
-    // Trạng thái Thu âm Microphone
-    private var audioRecorder: ChunkedAudioRecorder? = null
-    private var timerJob: Job? = null
-    private var amplitudeJob: Job? = null
-    private val inFlightLiveChunkJobs = mutableListOf<Job>()
-
-    private val _isRecording = MutableStateFlow(false)
-    val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
-
-    private val _recordingElapsedSec = MutableStateFlow(0)
-    val recordingElapsedSec: StateFlow<Int> = _recordingElapsedSec.asStateFlow()
-
-    private val _liveAmplitude = MutableStateFlow(0.06f)
-    val liveAmplitude: StateFlow<Float> = _liveAmplitude.asStateFlow()
-
-    private val _liveSessionState = MutableStateFlow("ready")
-    val liveSessionState: StateFlow<String> = _liveSessionState.asStateFlow()
-
-    private val _liveFeedItems = MutableStateFlow<List<LiveFeedItemUi>>(emptyList())
-    val liveFeedItems: StateFlow<List<LiveFeedItemUi>> = _liveFeedItems.asStateFlow()
-
-    // Trạng thái Batch Upload
-    private val _isAnalyzingBatch = MutableStateFlow(false)
-    val isAnalyzingBatch: StateFlow<Boolean> = _isAnalyzingBatch.asStateFlow()
-
-    // Ngôn ngữ
     private val _languageMode = MutableStateFlow(LectureLanguageMode.AUTO)
     val languageMode: StateFlow<LectureLanguageMode> = _languageMode.asStateFlow()
 
-    // =========================================================================
-    // 4. Các luồng dữ liệu hiện hữu (Slides, Chapters, Graph, Dictionary)
-    // =========================================================================
+    // 1. Môn học
+    private val _courses = MutableStateFlow<List<CourseUiItem>>(emptyList())
+    val courses: StateFlow<List<CourseUiItem>> = _courses.asStateFlow()
+
+    private val _selectedCourseId = MutableStateFlow(0L)
+    val selectedCourseId: StateFlow<Long> = _selectedCourseId.asStateFlow()
+
+    // 2. Kho tài liệu theo môn
+    private val _slideVault = MutableStateFlow<List<VaultSlideFileUi>>(emptyList())
+    val slideVault: StateFlow<List<VaultSlideFileUi>> = _slideVault.asStateFlow()
+
+    // 3. Bài giảng & Vở ghi chép Inline
     private val _chapters = MutableStateFlow<List<ChapterUiModel>>(emptyList())
     val chapters: StateFlow<List<ChapterUiModel>> = _chapters.asStateFlow()
 
-    private val _currentLectureId = MutableStateFlow(1L)
+    private val _currentLectureId = MutableStateFlow(0L)
     val currentLectureId: StateFlow<Long> = _currentLectureId.asStateFlow()
 
-    private val _currentLectureTitle = MutableStateFlow("Chapter 1: Tổng quan về Trí tuệ Nhân tạo & Tác tử Thông minh")
+    private val _currentLectureTitle = MutableStateFlow("")
     val currentLectureTitle: StateFlow<String> = _currentLectureTitle.asStateFlow()
 
-    private val _currentSlideIndex = MutableStateFlow(0)
-    val currentSlideIndex: StateFlow<Int> = _currentSlideIndex.asStateFlow()
+    private val _inlinePages = MutableStateFlow<List<AnnotatedSlidePageUi>>(emptyList())
+    val inlinePages: StateFlow<List<AnnotatedSlidePageUi>> = _inlinePages.asStateFlow()
 
     private val _targetAudioSec = MutableStateFlow<Float?>(null)
     val targetAudioSec: StateFlow<Float?> = _targetAudioSec.asStateFlow()
@@ -149,27 +114,21 @@ class StudyAiViewModel(
     private val _targetSlidePage = MutableStateFlow<Int?>(null)
     val targetSlidePage: StateFlow<Int?> = _targetSlidePage.asStateFlow()
 
-    private val _slides = MutableStateFlow<List<SlideUi>>(emptyList())
-    val slides: StateFlow<List<SlideUi>> = _slides.asStateFlow()
+    // 4. Upload & tiến độ xử lý nền
+    private val _uploadProgress = MutableStateFlow(0)
+    val uploadProgress: StateFlow<Int> = _uploadProgress.asStateFlow()
 
-    private val _nodes = MutableStateFlow<List<ConceptNodeUi>>(emptyList())
-    val nodes: StateFlow<List<ConceptNodeUi>> = _nodes.asStateFlow()
+    private val _uploadStatusText = MutableStateFlow("")
+    val uploadStatusText: StateFlow<String> = _uploadStatusText.asStateFlow()
 
-    private val _edges = MutableStateFlow<List<ConceptEdgeUi>>(emptyList())
-    val edges: StateFlow<List<ConceptEdgeUi>> = _edges.asStateFlow()
+    private val _isProcessingQueue = MutableStateFlow(false)
+    val isProcessingQueue: StateFlow<Boolean> = _isProcessingQueue.asStateFlow()
 
-    private val _mindmapState = MutableStateFlow(CourseMindmapUiState(courseId = 1L, courseName = "Môn học"))
+    // 5. Mindmap 3 cấp
+    private val _mindmapState = MutableStateFlow(CourseMindmapUiState(courseId = 0L, courseName = "Môn học"))
     val mindmapState: StateFlow<CourseMindmapUiState> = _mindmapState.asStateFlow()
 
-    private val _tasks = MutableStateFlow<List<TaskItemUi>>(emptyList())
-    val tasks: StateFlow<List<TaskItemUi>> = _tasks.asStateFlow()
-
-    private val _dictionaryEntries = MutableStateFlow<List<CourseDictionaryItemUi>>(emptyList())
-    val dictionaryEntries: StateFlow<List<CourseDictionaryItemUi>> = _dictionaryEntries.asStateFlow()
-
-    private val _selectedConceptDetail = MutableStateFlow<LivingDictionaryUiModel?>(null)
-    val selectedConceptDetail: StateFlow<LivingDictionaryUiModel?> = _selectedConceptDetail.asStateFlow()
-
+    // 6. Từ điển sống
     private val _savedLivingEntries = MutableStateFlow<List<SavedLivingEntry>>(emptyList())
     val savedLivingEntries: StateFlow<List<SavedLivingEntry>> = _savedLivingEntries.asStateFlow()
 
@@ -182,60 +141,194 @@ class StudyAiViewModel(
     private val _isLookingUpLivingTerm = MutableStateFlow(false)
     val isLookingUpLivingTerm: StateFlow<Boolean> = _isLookingUpLivingTerm.asStateFlow()
 
-    private val _isLoading = MutableStateFlow(false)
-    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+    // 7. Feynman Voice Check
+    private val _feynmanResult = MutableStateFlow<FeynmanEvalResponseDto?>(null)
+    val feynmanResult: StateFlow<FeynmanEvalResponseDto?> = _feynmanResult.asStateFlow()
 
-    private val _errorMessage = MutableStateFlow<String?>(null)
-    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    private val _isEvaluatingFeynman = MutableStateFlow(false)
+    val isEvaluatingFeynman: StateFlow<Boolean> = _isEvaluatingFeynman.asStateFlow()
 
-    // State cho tính năng kiểm thử nhanh ghi chú giọng nói (Voice Only Test)
-    private val _voiceTestResult = MutableStateFlow<VoiceNotesTestResponse?>(null)
-    val voiceTestResult: StateFlow<VoiceNotesTestResponse?> = _voiceTestResult.asStateFlow()
+    // 8. Thư mục Đề trắc nghiệm theo môn học (Course Quiz Bank)
+    private val _courseQuizzes = MutableStateFlow<List<CourseQuizDto>>(emptyList())
+    val courseQuizzes: StateFlow<List<CourseQuizDto>> = _courseQuizzes.asStateFlow()
 
-    private val _isVoiceTesting = MutableStateFlow(false)
-    val isVoiceTesting: StateFlow<Boolean> = _isVoiceTesting.asStateFlow()
+    private val _activeQuiz = MutableStateFlow<CourseQuizDto?>(null)
+    val activeQuiz: StateFlow<CourseQuizDto?> = _activeQuiz.asStateFlow()
 
-    // State cho tính năng Nhận diện & Lọc giọng giảng viên (Speaker Verification)
-    private val _voiceprintStatus = MutableStateFlow<VoiceprintStatusResponse?>(null)
-    val voiceprintStatus: StateFlow<VoiceprintStatusResponse?> = _voiceprintStatus.asStateFlow()
+    private val _activeQuizPracticeWrongOnly = MutableStateFlow(false)
+    val activeQuizPracticeWrongOnly: StateFlow<Boolean> = _activeQuizPracticeWrongOnly.asStateFlow()
 
-    private val _isEnrollingVoice = MutableStateFlow(false)
-    val isEnrollingVoice: StateFlow<Boolean> = _isEnrollingVoice.asStateFlow()
+    private val _isGeneratingQuiz = MutableStateFlow(false)
+    val isGeneratingQuiz: StateFlow<Boolean> = _isGeneratingQuiz.asStateFlow()
 
-    fun clearVoiceTestResult() {
-        _voiceTestResult.value = null
+    private val _isSubmittingQuiz = MutableStateFlow(false)
+    val isSubmittingQuiz: StateFlow<Boolean> = _isSubmittingQuiz.asStateFlow()
+
+    fun setLanguageMode(mode: LectureLanguageMode) {
+        _languageMode.value = mode
+    }
+
+    fun clearFeynmanResult() {
+        _feynmanResult.value = null
+    }
+
+    fun clearTargetAudio() {
+        _targetAudioSec.value = null
+    }
+
+    fun clearTargetSlidePage() {
+        _targetSlidePage.value = null
     }
 
     // =========================================================================
-    // HÀM XỬ LÝ MÔN HỌC (COURSES)
+    // NẠP DỮ LIỆU ĐỒNG BỘ (TỰ ĐỘNG CHỌN ĐÚNG MÔN HỌC ĐANG CÓ TRÊN DB)
     // =========================================================================
-    fun loadCourses() {
-        viewModelScope.launch {
-            try {
-                val res = apiService.getCourses()
-                if (res.isSuccessful && res.body() != null) {
-                    val list = res.body()!!.courses.map {
-                        CourseUiItem(
-                            id = it.id,
-                            name = it.name,
-                            code = it.code ?: "",
-                            lecturer = it.lecturer ?: "",
-                            slideCount = it.slideCount,
-                        )
-                    }
-                    _courses.value = list
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi khi tải danh sách môn học: ${e.message}")
+    private suspend fun loadCoursesSuspend() {
+        val res = apiService.getCourses()
+        if (res.isSuccessful && res.body() != null) {
+            _courses.value = res.body()!!.courses.map {
+                CourseUiItem(
+                    id = it.id,
+                    name = it.name,
+                    code = it.code ?: "",
+                    lecturer = it.lecturer ?: "",
+                    slideCount = it.slideCount,
+                    quizCount = it.quizCount,
+                )
             }
         }
     }
 
+    private suspend fun loadSlideVaultSuspend(courseId: Long) {
+        try {
+            val res = apiService.getSlideVault(courseId)
+            if (res.isSuccessful && res.body() != null) {
+                _slideVault.value = res.body()!!.slideVault.map {
+                    VaultSlideFileUi(
+                        id = it.id,
+                        fileName = it.fileName,
+                        pageCount = it.pageCount,
+                        uri = null,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "loadSlideVaultSuspend error: ${e.message}")
+        }
+    }
+
+    private suspend fun loadLectureInlineNotesSuspend(lectureId: Long) {
+        try {
+            val res = apiService.getLectureInlineNotes(lectureId)
+            if (res.isSuccessful && res.body() != null) {
+                val body = res.body()!!
+                _inlinePages.value = mapDtoToAnnotatedPages(body.pages)
+                if (body.title.isNotBlank()) _currentLectureTitle.value = body.title
+                _isOfflineMode.value = false
+                saveLectureOfflineCache(lectureId = lectureId, title = body.title, inlineNotes = body)
+            } else {
+                applyOfflineCacheIfAvailable(lectureId)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "loadLectureInlineNotesSuspend error: ${e.message}")
+            applyOfflineCacheIfAvailable(lectureId)
+        }
+    }
+
+    fun loadAllData(courseId: Long? = null, lectureId: Long? = null) {
+        viewModelScope.launch {
+            _isLoading.value = true
+            _errorMessage.value = null
+            var fallbackLectureId = lectureId ?: _currentLectureId.value
+            try {
+                // 1. Lấy danh sách môn trước để luôn trỏ đúng môn có thật (tránh hardcode courseId = 1)
+                loadCoursesSuspend()
+                val resolvedCourseId = when {
+                    courseId != null && courseId > 0L && _courses.value.any { it.id == courseId } -> courseId
+                    _selectedCourseId.value > 0L && _courses.value.any { it.id == _selectedCourseId.value } -> _selectedCourseId.value
+                    else -> _courses.value.firstOrNull()?.id ?: (courseId ?: 0L)
+                }
+                _selectedCourseId.value = resolvedCourseId
+
+                if (resolvedCourseId <= 0L) {
+                    _slideVault.value = emptyList()
+                    _chapters.value = emptyList()
+                    _inlinePages.value = emptyList()
+                    _currentLectureId.value = 0L
+                    _currentLectureTitle.value = ""
+                    _mindmapState.value = CourseMindmapUiState(courseId = 0L, courseName = "Chưa có môn học")
+                    _savedLivingEntries.value = emptyList()
+                    _courseQuizzes.value = emptyList()
+                    return@launch
+                }
+
+                // 2. Nạp kho tài liệu & danh sách bài giảng của môn
+                loadSlideVaultSuspend(resolvedCourseId)
+
+                val lecRes = apiService.getCourseLectures(resolvedCourseId)
+                if (lecRes.isSuccessful && lecRes.body() != null) {
+                    _chapters.value = lecRes.body()!!.lectures.map {
+                        ChapterUiModel(
+                            id = it.id,
+                            title = it.title,
+                            slideCount = it.slideCount,
+                        )
+                    }
+                } else {
+                    _chapters.value = emptyList()
+                }
+
+                val resolvedLectureId: Long? = when {
+                    lectureId != null && _chapters.value.any { it.id == lectureId } -> lectureId
+                    _chapters.value.isNotEmpty() -> _chapters.value.first().id // Mới nhất (backend orderByDesc id)
+                    else -> null
+                }
+
+                if (resolvedLectureId != null) {
+                    fallbackLectureId = resolvedLectureId
+                    _currentLectureId.value = resolvedLectureId
+                    loadLectureInlineNotesSuspend(resolvedLectureId)
+                } else {
+                    _inlinePages.value = emptyList()
+                    _currentLectureId.value = 0L
+                    val courseName = _courses.value.find { it.id == resolvedCourseId }?.name ?: "Môn học"
+                    _currentLectureTitle.value = "$courseName • Chưa có bài học"
+                }
+
+                // 3. Mindmap 3 cấp, Kho Từ điển sống, Kho Đề ôn tập
+                refreshCourseMindmapSuspend(resolvedCourseId)
+                loadSavedLivingEntriesSuspend(resolvedCourseId)
+                loadCourseQuizzesSuspend(resolvedCourseId)
+            } catch (e: Exception) {
+                Log.e(TAG, "loadAllData error", e)
+                if (fallbackLectureId <= 0L || !applyOfflineCacheIfAvailable(fallbackLectureId)) {
+                    _errorMessage.value = "Lỗi kết nối máy chủ StudyAI: ${e.localizedMessage ?: e.javaClass.simpleName}"
+                }
+                val cId = _selectedCourseId.value
+                if (cId > 0L) {
+                    val fallbackBranches = buildFallbackMindmapBranches(cId)
+                    if (fallbackBranches.isNotEmpty()) {
+                        val cName = _courses.value.find { it.id == cId }?.name ?: _mindmapState.value.courseName
+                        _mindmapState.value = _mindmapState.value.copy(courseId = cId, courseName = cName, branches = fallbackBranches)
+                    }
+                    val cachedLiving = loadLivingDictionaryCache(cId)
+                    if (cachedLiving.isNotEmpty()) _savedLivingEntries.value = cachedLiving
+                    val cachedQuizzes = loadCourseQuizzesCache(cId)
+                    if (cachedQuizzes.isNotEmpty()) _courseQuizzes.value = cachedQuizzes
+                }
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    // =========================================================================
+    // MÔN HỌC (CRUD)
+    // =========================================================================
     fun addCourse(name: String, code: String, lecturer: String) {
         viewModelScope.launch {
             try {
-                val req = CourseCreateUpdateRequest(name = name, code = code, lecturer = lecturer)
-                val res = apiService.createCourse(req)
+                val res = apiService.createCourse(CourseCreateUpdateRequest(name = name, code = code, lecturer = lecturer))
                 if (res.isSuccessful && res.body() != null) {
                     val created = res.body()!!
                     val newItem = CourseUiItem(
@@ -244,8 +337,12 @@ class StudyAiViewModel(
                         code = created.code ?: "",
                         lecturer = created.lecturer ?: "",
                         slideCount = created.slideCount,
+                        quizCount = created.quizCount,
                     )
                     _courses.value = _courses.value + newItem
+                    if (_selectedCourseId.value <= 0L) {
+                        switchCourse(newItem.id)
+                    }
                 }
             } catch (e: Exception) {
                 _errorMessage.value = "Không thể thêm môn học: ${e.message}"
@@ -256,8 +353,7 @@ class StudyAiViewModel(
     fun updateCourse(id: Long, name: String, code: String, lecturer: String) {
         viewModelScope.launch {
             try {
-                val req = CourseCreateUpdateRequest(name = name, code = code, lecturer = lecturer)
-                val res = apiService.updateCourse(id, req)
+                val res = apiService.updateCourse(id, CourseCreateUpdateRequest(name = name, code = code, lecturer = lecturer))
                 if (res.isSuccessful) {
                     _courses.value = _courses.value.map {
                         if (it.id == id) it.copy(name = name, code = code, lecturer = lecturer) else it
@@ -274,7 +370,12 @@ class StudyAiViewModel(
             try {
                 val res = apiService.deleteCourse(id)
                 if (res.isSuccessful) {
-                    _courses.value = _courses.value.filter { it.id != id }
+                    val remaining = _courses.value.filterNot { it.id == id }
+                    _courses.value = remaining
+                    if (_selectedCourseId.value == id) {
+                        val nextId = remaining.firstOrNull()?.id
+                        loadAllData(courseId = nextId, lectureId = null)
+                    }
                 }
             } catch (e: Exception) {
                 _errorMessage.value = "Không thể xóa môn học: ${e.message}"
@@ -282,60 +383,36 @@ class StudyAiViewModel(
         }
     }
 
-    fun selectCourse(courseId: Long) {
+    fun switchCourse(courseId: Long) {
         _selectedCourseId.value = courseId
-        _liveSessionState.value = "ready"
-        _liveFeedItems.value = emptyList()
         _uploadProgress.value = 0
         _uploadStatusText.value = ""
         loadAllData(courseId = courseId, lectureId = null)
     }
 
     // =========================================================================
-    // HÀM XỬ LÝ KHO LƯU TRỮ SLIDE (SLIDE VAULT)
+    // KHO TÀI LIỆU / SLIDE
     // =========================================================================
-    fun loadSlideVault(courseId: Long) {
-        viewModelScope.launch {
-            try {
-                val res = apiService.getSlideVault(courseId)
-                if (res.isSuccessful && res.body() != null) {
-                    _slideVault.value = res.body()!!.slideVault.map {
-                        VaultSlideFileUi(
-                            id = it.id,
-                            fileName = it.fileName,
-                            pageCount = it.pageCount,
-                            uri = null,
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi loadSlideVault: ${e.message}")
-            }
-        }
-    }
-
     fun uploadSlideToVault(context: Context, uri: Uri) {
+        val courseId = _selectedCourseId.value
+        if (courseId <= 0L) {
+            _errorMessage.value = "Vui lòng tạo môn học trước khi thêm tài liệu."
+            return
+        }
         viewModelScope.launch {
             _isLoading.value = true
             try {
                 val part = uriToMultipartPart(context, uri, "slide_file")
-                val res = apiService.uploadSlideToVault(_selectedCourseId.value, part)
+                val res = apiService.uploadSlideToVault(courseId, part)
                 if (res.isSuccessful && res.body() != null) {
                     val b = res.body()!!
-                    val newItem = VaultSlideFileUi(
-                        id = b.id,
-                        fileName = b.fileName,
-                        pageCount = b.pageCount,
-                        uri = uri,
-                    )
+                    val newItem = VaultSlideFileUi(id = b.id, fileName = b.fileName, pageCount = b.pageCount, uri = uri)
                     _slideVault.value = listOf(newItem) + _slideVault.value
-
-                    // Tự động mọc nhánh Mindmap mới cho Slide vừa nạp (Màn hình 3)
                     appendOptimisticSlideBranchToMindmap(b)
-                    refreshCourseMindmapSuspend(_selectedCourseId.value)
+                    refreshCourseMindmapSuspend(courseId)
                 }
             } catch (e: Exception) {
-                _errorMessage.value = "Lỗi khi upload slide vào kho: ${e.message}"
+                _errorMessage.value = "Lỗi khi thêm tài liệu vào kho: ${e.message}"
             } finally {
                 _isLoading.value = false
             }
@@ -343,7 +420,7 @@ class StudyAiViewModel(
     }
 
     // =========================================================================
-    // HÀM XỬ LÝ VỞ GHI CHÉP INLINE, OFFLINE CACHE, CRUD & EXPORT (TUẦN 4)
+    // VỞ GHI CHÉP INLINE, OFFLINE CACHE, CRUD & EXPORT MARKDOWN
     // =========================================================================
     private fun lectureCacheFile(lectureId: Long): File? {
         val ctx = appContext ?: return null
@@ -354,7 +431,6 @@ class StudyAiViewModel(
         lectureId: Long,
         title: String? = null,
         inlineNotes: LectureInlineNotesResponse? = null,
-        workspace: LectureWorkspaceResponse? = null,
     ) {
         val file = lectureCacheFile(lectureId) ?: return
         try {
@@ -363,12 +439,11 @@ class StudyAiViewModel(
                 lectureId = lectureId,
                 title = title ?: inlineNotes?.title ?: existing?.title ?: _currentLectureTitle.value,
                 inlineNotes = inlineNotes ?: existing?.inlineNotes,
-                workspace = workspace ?: existing?.workspace,
                 cachedAtMs = System.currentTimeMillis(),
             )
             file.writeText(gson.toJson(merged))
         } catch (e: Exception) {
-            Log.w(TAG, "Không thể ghi cache offline cho bài giảng $lectureId: ${e.message}")
+            Log.w(TAG, "Không thể ghi cache offline cho bài học $lectureId: ${e.message}")
         }
     }
 
@@ -378,56 +453,26 @@ class StudyAiViewModel(
         return try {
             gson.fromJson(file.readText(), LectureOfflineCachePayload::class.java)
         } catch (e: Exception) {
-            Log.w(TAG, "Không thể đọc cache offline cho bài giảng $lectureId: ${e.message}")
+            Log.w(TAG, "Không thể đọc cache offline cho bài học $lectureId: ${e.message}")
             null
         }
     }
 
     private fun applyOfflineCacheIfAvailable(lectureId: Long): Boolean {
         val cached = loadLectureOfflineCache(lectureId) ?: return false
-        var applied = false
-        cached.inlineNotes?.let { inline ->
-            _inlinePages.value = mapDtoToAnnotatedPages(inline.pages)
-            _generalNotes.value = inline.generalNotes ?: emptyList()
-            if (inline.title.isNotBlank()) _currentLectureTitle.value = inline.title
-            applied = true
-        }
-        cached.workspace?.let { ws ->
-            _slides.value = mapSlides(ws.slides)
-            applied = true
-        }
-        if (applied) {
-            _currentLectureId.value = lectureId
-            if (cached.title.isNotBlank()) _currentLectureTitle.value = cached.title
-            _isOfflineMode.value = true
-            _errorMessage.value = null
-        }
-        return applied
-    }
-
-    fun loadLectureInlineNotes(lectureId: Long) {
-        viewModelScope.launch {
-            try {
-                val res = apiService.getLectureInlineNotes(lectureId)
-                if (res.isSuccessful && res.body() != null) {
-                    val body = res.body()!!
-                    _inlinePages.value = mapDtoToAnnotatedPages(body.pages)
-                    _generalNotes.value = body.generalNotes ?: emptyList()
-                    if (body.title.isNotBlank()) _currentLectureTitle.value = body.title
-                    _isOfflineMode.value = false
-                    saveLectureOfflineCache(lectureId = lectureId, title = body.title, inlineNotes = body)
-                } else {
-                    applyOfflineCacheIfAvailable(lectureId)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi loadLectureInlineNotes: ${e.message}")
-                applyOfflineCacheIfAvailable(lectureId)
-            }
-        }
+        val inline = cached.inlineNotes ?: return false
+        _inlinePages.value = mapDtoToAnnotatedPages(inline.pages)
+        _currentLectureId.value = lectureId
+        if (inline.title.isNotBlank()) _currentLectureTitle.value = inline.title
+        else if (cached.title.isNotBlank()) _currentLectureTitle.value = cached.title
+        _isOfflineMode.value = true
+        _errorMessage.value = null
+        return true
     }
 
     private fun persistCurrentInlinePagesToCache() {
         val lectureId = _currentLectureId.value
+        if (lectureId <= 0L) return
         val dtoPages = _inlinePages.value.map { page ->
             AnnotatedSlidePageDto(
                 pageNumber = page.pageNumber,
@@ -454,11 +499,7 @@ class StudyAiViewModel(
                         highlights = b.highlights.map { h ->
                             InlineConceptHighlightDto(
                                 term = h.term,
-                                sourceType = if (h.sourceType == HighlightSourceType.PREVIOUS_LECTURE) {
-                                    "PREVIOUS_LECTURE"
-                                } else {
-                                    "ACADEMIC_INTERNET"
-                                },
+                                sourceType = if (h.sourceType == HighlightSourceType.PREVIOUS_LECTURE) "PREVIOUS_LECTURE" else "ACADEMIC_INTERNET",
                                 sourceLabel = h.sourceLabel,
                                 explanation = h.explanation,
                             )
@@ -474,16 +515,67 @@ class StudyAiViewModel(
                 lectureId = lectureId,
                 title = _currentLectureTitle.value,
                 pages = dtoPages,
-                generalNotes = _generalNotes.value,
             ),
         )
+    }
+
+    fun switchLecture(lectureId: Long, targetSec: Float? = null) {
+        viewModelScope.launch {
+            _isLoading.value = true
+            _errorMessage.value = null
+            try {
+                _currentLectureId.value = lectureId
+                _chapters.value.find { it.id == lectureId }?.let { ch ->
+                    _currentLectureTitle.value = ch.title
+                }
+                loadLectureInlineNotesSuspend(lectureId)
+                if (targetSec != null && targetSec > 0f) {
+                    _targetAudioSec.value = targetSec
+                }
+            } finally {
+                _isLoading.value = false
+            }
+        }
+    }
+
+    fun jumpToChapterSlide(lectureId: Int, slideNumber: Int, timestampSec: Float) {
+        _targetSlidePage.value = slideNumber.coerceAtLeast(1)
+        if (lectureId.toLong() == _currentLectureId.value) {
+            if (timestampSec > 0f) _targetAudioSec.value = timestampSec
+        } else {
+            switchLecture(lectureId.toLong(), if (timestampSec > 0f) timestampSec else null)
+        }
+    }
+
+    fun toggleConfusedBlock(blockId: String) {
+        val lectureId = _currentLectureId.value
+        if (lectureId <= 0L) return
+        viewModelScope.launch {
+            try {
+                val res = apiService.toggleConfusedBlock(lectureId, blockId)
+                val newStatus = if (res.isSuccessful && res.body() != null) {
+                    res.body()!!.isConfused
+                } else {
+                    val cur = _inlinePages.value.flatMap { it.blocks }.find { it.blockId == blockId }
+                    !(cur?.isMarkedConfused ?: false)
+                }
+                _inlinePages.value = _inlinePages.value.map { page ->
+                    page.copy(
+                        blocks = page.blocks.map { b ->
+                            if (b.blockId == blockId) b.copy(isMarkedConfused = newStatus) else b
+                        }
+                    )
+                }
+                persistCurrentInlinePagesToCache()
+            } catch (e: Exception) {
+                Log.w(TAG, "toggleConfusedBlock error: ${e.message}")
+            }
+        }
     }
 
     fun updateInlineNote(noteId: String, newText: String) {
         val cleaned = newText.trim()
         if (cleaned.isEmpty()) return
-
-        // Cập nhật UI ngay lập tức và đồng bộ xuống cache ngoại tuyến
         _inlinePages.value = _inlinePages.value.map { page ->
             page.copy(
                 blocks = page.blocks.map { block ->
@@ -502,7 +594,7 @@ class StudyAiViewModel(
             try {
                 val res = apiService.updateInlineNote(numericId, UpdateInlineNoteRequest(cleaned))
                 if (res.isSuccessful) {
-                    loadLectureInlineNotes(_currentLectureId.value)
+                    loadLectureInlineNotesSuspend(_currentLectureId.value)
                 } else {
                     _errorMessage.value = "Không thể lưu ghi chú lên máy chủ (${res.code()})."
                 }
@@ -515,13 +607,10 @@ class StudyAiViewModel(
     }
 
     fun deleteInlineNote(noteId: String) {
-        // Xóa khỏi UI ngay lập tức và đồng bộ xuống cache ngoại tuyến
         _inlinePages.value = _inlinePages.value.map { page ->
             page.copy(
                 blocks = page.blocks.map { block ->
-                    block.copy(
-                        inlineNotes = block.inlineNotes.filterNot { it.id == noteId }
-                    )
+                    block.copy(inlineNotes = block.inlineNotes.filterNot { it.id == noteId })
                 }
             )
         }
@@ -532,7 +621,7 @@ class StudyAiViewModel(
             try {
                 val res = apiService.deleteInlineNote(numericId)
                 if (res.isSuccessful) {
-                    loadLectureInlineNotes(_currentLectureId.value)
+                    loadLectureInlineNotesSuspend(_currentLectureId.value)
                 } else {
                     _errorMessage.value = "Không thể xóa ghi chú trên máy chủ (${res.code()})."
                 }
@@ -545,14 +634,14 @@ class StudyAiViewModel(
     }
 
     fun exportAndShareMarkdown(context: Context, lectureId: Long = _currentLectureId.value) {
+        if (lectureId <= 0L) {
+            Toast.makeText(context, "Chưa có bài học để xuất.", Toast.LENGTH_SHORT).show()
+            return
+        }
         viewModelScope.launch {
             val markdown = try {
                 val res = apiService.exportLectureMarkdown(lectureId)
-                if (res.isSuccessful && res.body() != null) {
-                    res.body()!!.string()
-                } else {
-                    buildLocalMarkdownFallback()
-                }
+                if (res.isSuccessful && res.body() != null) res.body()!!.string() else buildLocalMarkdownFallback()
             } catch (e: Exception) {
                 Log.w(TAG, "exportLectureMarkdown offline fallback: ${e.message}")
                 buildLocalMarkdownFallback()
@@ -563,12 +652,7 @@ class StudyAiViewModel(
                 return@launch
             }
 
-            // Lưu bản sao cục bộ lecture_{id}_notes.md trong thư mục app
-            try {
-                val outFile = File(context.filesDir, "lecture_${lectureId}_notes.md")
-                outFile.writeText(markdown)
-            } catch (_: Exception) {}
-
+            runCatching { File(context.filesDir, "lecture_${lectureId}_notes.md").writeText(markdown) }
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/markdown"
                 putExtra(Intent.EXTRA_SUBJECT, "${_currentLectureTitle.value} - StudyAI Notes.md")
@@ -584,7 +668,7 @@ class StudyAiViewModel(
         sb.appendLine("# ${_currentLectureTitle.value}")
         sb.appendLine()
         _inlinePages.value.forEach { page ->
-            sb.appendLine("## Slide ${page.pageNumber}: ${page.slideTitle}")
+            sb.appendLine("## Trang ${page.pageNumber}: ${page.slideTitle}")
             sb.appendLine()
             page.blocks.forEach { b ->
                 val confused = if (b.isMarkedConfused) " **[Cần xem lại]**" else ""
@@ -594,7 +678,8 @@ class StudyAiViewModel(
                     else -> sb.appendLine("- ${b.originalSlideText}$confused")
                 }
                 b.inlineNotes.forEach { n ->
-                    sb.appendLine("  > **[${n.timestampLabel}]** ${n.explanationText}")
+                    if (n.timestampSec > 0f) sb.appendLine("  > **[${n.timestampLabel}]** ${n.explanationText}")
+                    else sb.appendLine("  > ${n.explanationText}")
                 }
             }
             sb.appendLine()
@@ -602,311 +687,30 @@ class StudyAiViewModel(
         return sb.toString()
     }
 
-    fun toggleConfusedBlock(blockId: String) {
-        viewModelScope.launch {
-            try {
-                val res = apiService.toggleConfusedBlock(_currentLectureId.value, blockId)
-                val newStatus = if (res.isSuccessful && res.body() != null) {
-                    res.body()!!.isConfused
-                } else {
-                    // Fallback toggle local
-                    val currentBlock = _inlinePages.value
-                        .flatMap { it.blocks }
-                        .find { it.blockId == blockId }
-                    !(currentBlock?.isMarkedConfused ?: false)
-                }
-
-                _inlinePages.value = _inlinePages.value.map { page ->
-                    page.copy(
-                        blocks = page.blocks.map { b ->
-                            if (b.blockId == blockId) b.copy(isMarkedConfused = newStatus) else b
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi toggleConfusedBlock: ${e.message}")
-            }
-        }
-    }
-
-    fun markCurrentBlockConfused() {
-        val targetBlockId = _activeSpokenBlockId.value
-            ?: _inlinePages.value.firstOrNull()?.blocks?.firstOrNull()?.blockId
-        if (targetBlockId != null) {
-            val matchedPage = _inlinePages.value.find { p -> p.blocks.any { it.blockId == targetBlockId } }
-            val matchedBlock = matchedPage?.blocks?.find { it.blockId == targetBlockId }
-            val pinItem = LiveFeedItemUi(
-                id = "pin_${System.currentTimeMillis()}_$targetBlockId",
-                kind = LiveFeedKind.CONFUSED_PIN,
-                slideNumber = matchedPage?.pageNumber ?: 1,
-                timestampLabel = formatSeconds(_recordingElapsedSec.value.toFloat()),
-                text = matchedBlock?.originalSlideText?.takeIf { it.isNotBlank() } ?: "Đoạn đang giảng",
-            )
-            _liveFeedItems.value = listOf(pinItem) + _liveFeedItems.value
-            toggleConfusedBlock(targetBlockId)
-        }
-    }
-
-    fun startLiveFollowRecording(context: Context, vaultSlide: VaultSlideFileUi) {
-        if (_isRecording.value) return
-
-        viewModelScope.launch {
-            _isRecording.value = true
-            _recordingElapsedSec.value = 0
-            _liveSessionState.value = "recording"
-            _liveFeedItems.value = emptyList()
-            _liveAmplitude.value = 0.06f
-
-            // 1. Gọi backend khởi tạo bài giảng live và copy blocks
-            try {
-                val vaultId = vaultSlide.id.toLongOrNull() ?: 1L
-                val req = StartLiveLectureRequest(
-                    courseId = _selectedCourseId.value,
-                    vaultSlideId = vaultId,
-                    title = vaultSlide.fileName,
-                    language = _languageMode.value.apiCode
-                )
-                val startRes = apiService.startLiveLecture(req)
-                if (startRes.isSuccessful && startRes.body() != null) {
-                    val b = startRes.body()!!
-                    _currentLectureId.value = b.lectureId
-                    _currentLectureTitle.value = b.title
-                    _inlinePages.value = mapDtoToAnnotatedPages(b.pages)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi startLiveLecture: ${e.message}")
-            }
-
-            // 2. Chạy Timer hiển thị giây & cập nhật sóng âm thực tế
-            timerJob = launch {
-                while (isActive && _isRecording.value) {
-                    delay(1000L)
-                    _recordingElapsedSec.value += 1
-                }
-            }
-            amplitudeJob?.cancel()
-            amplitudeJob = launch {
-                while (isActive && _isRecording.value) {
-                    _liveAmplitude.value = audioRecorder?.getNormalizedAmplitude() ?: 0.06f
-                    delay(120L)
-                }
-            }
-
-            // 3. Khởi động Micro thu âm revolving chunks
-            if (audioRecorder == null) {
-                audioRecorder = ChunkedAudioRecorder(context.applicationContext)
-            }
-
-            audioRecorder?.startRecording(viewModelScope) { chunkFile, startSec ->
-                uploadLiveChunk(chunkFile, startSec)
-            }
-        }
-    }
-
-    private fun uploadLiveChunk(chunkFile: File, startSec: Float) {
-        val job = viewModelScope.launch {
-            uploadLiveChunkSuspend(chunkFile, startSec)
-        }
-        inFlightLiveChunkJobs.add(job)
-        job.invokeOnCompletion { inFlightLiveChunkJobs.remove(job) }
-    }
-
-    private suspend fun uploadLiveChunkSuspend(chunkFile: File, startSec: Float) {
-        try {
-            val reqFile = chunkFile.asRequestBody("audio/mp4".toMediaTypeOrNull())
-            val chunkPart = MultipartBody.Part.createFormData("audio_chunk", chunkFile.name, reqFile)
-            val startSecBody = startSec.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-            val langBody = _languageMode.value.apiCode.toRequestBody("text/plain".toMediaTypeOrNull())
-
-            val res = apiService.uploadLiveAudioChunk(
-                lectureId = _currentLectureId.value,
-                audioChunk = chunkPart,
-                chunkStartSec = startSecBody,
-                language = langBody
-            )
-
-            if (res.isSuccessful && res.body() != null) {
-                val ev = res.body()!!
-
-                // Nếu AI xác định đây là giọng sinh viên / tạp âm ngoài lề -> bỏ qua, giữ nguyên block đang sáng
-                if (ev.action == "ignored_non_teacher") {
-                    Log.d(TAG, "Chunk tại ${startSec}s bị lọc bỏ (không phải giọng giảng viên).")
-                    val blockedItem = LiveFeedItemUi(
-                        id = "blocked_${System.currentTimeMillis()}_$startSec",
-                        kind = LiveFeedKind.BLOCKED_NON_TEACHER,
-                        slideNumber = ev.matchedSlidePage ?: 1,
-                        timestampLabel = formatSeconds(startSec),
-                        text = "Đã chặn tiếng sinh viên bàn tán",
-                    )
-                    _liveFeedItems.value = listOf(blockedItem) + _liveFeedItems.value
-                    return
-                }
-
-                if (!ev.matchedBlockId.isNullOrBlank()) {
-                    _activeSpokenBlockId.value = ev.matchedBlockId
-                }
-
-                // Cập nhật luồng Live Feed nếu chunk sinh ra ghi chú giảng viên
-                if (ev.action == "attach_inline_note" && ev.inlineNote != null) {
-                    val feedNote = LiveFeedItemUi(
-                        id = "feed_note_${ev.inlineNote.id ?: System.currentTimeMillis()}",
-                        kind = LiveFeedKind.LECTURER_NOTE,
-                        slideNumber = ev.matchedSlidePage ?: 1,
-                        timestampLabel = formatSeconds(ev.inlineNote.timestampStartSec),
-                        text = ev.inlineNote.explanationText,
-                    )
-                    _liveFeedItems.value = listOf(feedNote) + _liveFeedItems.value
-                }
-
-                // Cập nhật trạng thái đang giảng và thêm note vào đúng block
-                _inlinePages.value = _inlinePages.value.map { page ->
-                    page.copy(
-                        blocks = page.blocks.map { b ->
-                            val isNowSpoken = if (!ev.matchedBlockId.isNullOrBlank()) {
-                                b.blockId == ev.matchedBlockId
-                            } else {
-                                b.isCurrentlySpoken
-                            }
-                            var updatedNotes = b.inlineNotes
-                            if (b.blockId == ev.matchedBlockId && ev.inlineNote != null && ev.action == "attach_inline_note") {
-                                val rawText = ev.inlineNote.rawTranscript ?: ""
-                                val newNote = InlineLecturerNote(
-                                    id = ev.inlineNote.id ?: "live_note_${System.currentTimeMillis()}",
-                                    explanationText = ev.inlineNote.explanationText,
-                                    timestampSec = ev.inlineNote.timestampStartSec,
-                                    timestampLabel = formatSeconds(ev.inlineNote.timestampStartSec),
-                                    category = inferNoteCategory(ev.inlineNote.category, ev.inlineNote.explanationText),
-                                    evidenceQuote = rawText,
-                                )
-                                updatedNotes = updatedNotes + newNote
-                            }
-                            var updatedHighlights = b.highlights
-                            if (b.blockId == ev.matchedBlockId && !ev.newHighlights.isNullOrEmpty()) {
-                                val newHl = ev.newHighlights.map {
-                                    InlineConceptHighlight(
-                                        term = it.term,
-                                        sourceType = if (it.sourceType.equals("previous_lecture", true))
-                                            HighlightSourceType.PREVIOUS_LECTURE else HighlightSourceType.ACADEMIC_INTERNET,
-                                        sourceLabel = it.sourceLabel,
-                                        explanation = it.explanation
-                                    )
-                                }
-                                updatedHighlights = updatedHighlights + newHl
-                            }
-                            b.copy(
-                                isCurrentlySpoken = isNowSpoken,
-                                inlineNotes = updatedNotes,
-                                highlights = updatedHighlights
-                            )
-                        }
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Lỗi uploadLiveChunk: ${e.message}")
-        } finally {
-            try {
-                if (chunkFile.exists()) chunkFile.delete()
-            } catch (_: Exception) {}
-        }
-    }
-
-    fun stopLiveFollowRecording(refineFullLecture: Boolean = false) {
-        _isRecording.value = false
-        timerJob?.cancel()
-        timerJob = null
-        amplitudeJob?.cancel()
-        amplitudeJob = null
-        _liveAmplitude.value = 0.06f
-
-        var finalChunk: Pair<File, Float>? = null
-        audioRecorder?.stopRecording { finalFile, startSec ->
-            finalChunk = finalFile to startSec
-        }
-
-        val lectureId = _currentLectureId.value
-        val pendingJobs = inFlightLiveChunkJobs.toList()
-
-        viewModelScope.launch {
-            // 1. Chờ toàn bộ chunk đang gửi hoàn tất + gửi nốt chunk cuối để không rớt câu nào
-            pendingJobs.forEach { it.join() }
-            finalChunk?.let { (file, sec) ->
-                uploadLiveChunkSuspend(file, sec)
-            }
-
-            // 2. Gọi finish-live ghép live_recording.m4a để ExoPlayer phát lại được ngay lập tức
-            var refinedQueued = false
-            try {
-                val res = apiService.finishLiveLecture(
-                    lectureId = lectureId,
-                    request = FinishLiveLectureRequest(refineFullLecture = refineFullLecture)
-                )
-                if (res.isSuccessful) {
-                    val body = res.body()
-                    _liveSessionState.value = "finished"
-                    refinedQueued = body?.refinedQueued == true
-                    Log.i(TAG, "Đã chốt buổi Live #$lectureId: $body")
-                } else {
-                    _errorMessage.value = "Không thể ghép file audio sau buổi Live (${res.code()})."
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Lỗi finishLiveLecture: ${e.message}")
-                _errorMessage.value = "Lỗi kết nối khi chốt buổi Live: ${e.message}"
-            }
-
-            if (refinedQueued) {
-                _isProcessingQueue.value = true
-                _uploadProgress.value = 5
-                _uploadStatusText.value = "Đang tinh chỉnh toàn bài bằng AI (pyannote + Viterbi + LLM)..."
-                try {
-                    pollLectureQueueUntilDone(
-                        lectureId = lectureId,
-                        lectureTitle = _currentLectureTitle.value,
-                    )
-                } finally {
-                    _isProcessingQueue.value = false
-                }
-            } else {
-                // 3. Tải lại danh sách note & cập nhật cache offline + nhánh Mindmap mới
-                loadLectureInlineNotes(lectureId)
-                refreshCourseMindmapSuspend(_selectedCourseId.value)
-            }
-        }
-    }
-
     // =========================================================================
-    // HÀM XỬ LÝ BATCH UPLOAD (SLIDE + AUDIO) QUA HÀNG ĐỢI & POLLING (TUẦN 1)
+    // TẠO VỞ GHI CHÉP (TỰ HỌC KHÔNG AUDIO HOẶC KÈM GHI ÂM + MỐC CHƯA HIỂU)
     // =========================================================================
-    private val _uploadProgress = MutableStateFlow(0)
-    val uploadProgress: StateFlow<Int> = _uploadProgress.asStateFlow()
-
-    private val _uploadStatusText = MutableStateFlow("")
-    val uploadStatusText: StateFlow<String> = _uploadStatusText.asStateFlow()
-
-    private val _isProcessingQueue = MutableStateFlow(false)
-    val isProcessingQueue: StateFlow<Boolean> = _isProcessingQueue.asStateFlow()
-
     private suspend fun pollLectureQueueUntilDone(
         lectureId: Long,
         lectureTitle: String,
         onDone: (Long) -> Unit = {},
     ) {
         var isDone = false
-        while (!isDone && kotlinx.coroutines.currentCoroutineContext().isActive) {
-            delay(2000)
+        while (!isDone && currentCoroutineContext().isActive) {
+            delay(900)
             val statusRes = apiService.getLectureStatus(lectureId)
             if (statusRes.isSuccessful && statusRes.body() != null) {
                 val st = statusRes.body()!!
                 val (mappedPercent, labelText) = when (st.processingStatus) {
                     "queued" -> 5 to "Đang xếp hàng chờ xử lý..."
-                    "parsing_slides" -> 15 to "Đang phân tích và trích xuất nội dung Slide (15%)..."
-                    "running_asr" -> 45 to "Đang nhận dạng giọng nói ASR & VAD (45%)..."
-                    "filtering_speaker" -> 55 to "Đang lọc tách giọng giảng viên & khử nhiễu (55%)..."
-                    "aligning_slides" -> 75 to "Đang căn gióng lời giảng vào từng trang Slide (75%)..."
-                    "synthesizing_notes" -> 90 to "Đang dùng LLM tổng hợp ghi chú thông minh (90%)..."
-                    "completed" -> 100 to "Hoàn tất xử lý bài giảng (100%)!"
+                    "parsing_slides" -> 20 to "Đang trích xuất nội dung tài liệu..."
+                    "running_asr" -> 45 to "Đang nhận dạng giọng nói chuẩn xác..."
+                    "aligning_slides" -> 70 to "Đang căn gióng nội dung theo trang..."
+                    "synthesizing_notes" -> 85 to "AI đang biên soạn vở học 3 tầng..."
+                    "saving_results" -> 95 to "Đang lưu trữ & cập nhật Mindmap..."
+                    "completed" -> 100 to "Hoàn tất vở ghi chép (100%)!"
                     "failed" -> 0 to "Xử lý thất bại: ${st.errorMessage ?: "Lỗi không xác định"}"
-                    else -> st.progressPercent.coerceIn(5, 99) to "Đang xử lý: ${st.processingStatus} (${st.progressPercent}%)"
+                    else -> st.progressPercent.coerceIn(5, 99) to "Đang xử lý (${st.progressPercent}%)..."
                 }
                 _uploadProgress.value = if (st.processingStatus == "failed") 0 else mappedPercent.coerceAtLeast(st.progressPercent)
                 _uploadStatusText.value = labelText
@@ -920,7 +724,7 @@ class StudyAiViewModel(
                     onDone(lectureId)
                 } else if (st.processingStatus == "failed") {
                     isDone = true
-                    _errorMessage.value = st.errorMessage ?: "Xử lý bài giảng thất bại."
+                    _errorMessage.value = st.errorMessage ?: "Xử lý tài liệu thất bại."
                 }
             }
         }
@@ -929,483 +733,68 @@ class StudyAiViewModel(
     fun uploadAndTrackLecture(
         context: Context,
         slideUri: Uri,
-        audioUri: Uri,
+        audioUri: Uri? = null,
         title: String? = null,
         languageMode: LectureLanguageMode = _languageMode.value,
+        confusedTimestampsSec: List<Float> = emptyList(),
         onDone: (Long) -> Unit = {}
     ) {
+        val courseId = _selectedCourseId.value
+        if (courseId <= 0L) {
+            _errorMessage.value = "Vui lòng tạo môn học trước khi nạp tài liệu."
+            return
+        }
         viewModelScope.launch {
             _isProcessingQueue.value = true
             _uploadProgress.value = 5
-            _uploadStatusText.value = "Đang tải Slide và Âm thanh lên Server..."
+            _uploadStatusText.value = if (audioUri != null) {
+                "Đang tải tài liệu và bản ghi âm lên..."
+            } else {
+                "Đang tải tài liệu để tạo vở tự học..."
+            }
             try {
                 val slidePart = uriToMultipartPart(context, slideUri, "slide_file")
-                val audioPart = uriToMultipartPart(context, audioUri, "audio_file")
+                val audioPart = audioUri?.let { uriToMultipartPart(context, it, "audio_file") }
                 val lectureTitle = title ?: getFileName(context, slideUri).substringBeforeLast(".")
                 val titleBody = lectureTitle.toRequestBody("text/plain".toMediaTypeOrNull())
                 val langBody = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull())
+                val confusedBody = if (confusedTimestampsSec.isNotEmpty()) {
+                    gson.toJson(confusedTimestampsSec).toRequestBody("text/plain".toMediaTypeOrNull())
+                } else null
 
                 val res = apiService.uploadLecture(
-                    courseId = _selectedCourseId.value,
+                    courseId = courseId,
                     title = titleBody,
                     language = langBody,
                     slideFile = slidePart,
-                    audioFile = audioPart
+                    audioFile = audioPart,
+                    confusedTimestampsJson = confusedBody,
                 )
 
                 if (res.isSuccessful && res.body() != null) {
                     val lectureId = res.body()!!.lectureId
-                    _uploadProgress.value = res.body()!!.progressPercent.coerceAtLeast(5)
-                    _uploadStatusText.value = "Đã xếp hàng xử lý (ID: $lectureId)..."
-                    pollLectureQueueUntilDone(
-                        lectureId = lectureId,
-                        lectureTitle = lectureTitle,
-                        onDone = onDone,
-                    )
+                    _uploadProgress.value = res.body()!!.progressPercent.coerceAtLeast(10)
+                    _uploadStatusText.value = if (audioUri != null) {
+                        "Đang xếp hàng xử lý bài học #$lectureId..."
+                    } else {
+                        "AI đang phân tích tài liệu #$lectureId..."
+                    }
+                    pollLectureQueueUntilDone(lectureId, lectureTitle, onDone)
                 } else {
                     _uploadProgress.value = 0
-                    _errorMessage.value = "Tải bài giảng lên server thất bại."
+                    _errorMessage.value = "Tải tài liệu thất bại (${res.code()})."
                 }
             } catch (e: Exception) {
                 _uploadProgress.value = 0
-                _errorMessage.value = "Lỗi upload bài giảng: ${e.message}"
+                _errorMessage.value = "Lỗi tải tài liệu: ${e.message}"
             } finally {
                 _isProcessingQueue.value = false
             }
         }
     }
 
-    fun testVoiceOnlyNotes(context: Context, audioUri: Uri, title: String = "Thử nghiệm ghi chú giọng nói") {
-        viewModelScope.launch {
-            _isVoiceTesting.value = true
-            _errorMessage.value = null
-            try {
-                val audioPart = uriToMultipartPart(context, audioUri, "audio_file")
-                val titleBody = title.toRequestBody("text/plain".toMediaTypeOrNull())
-                val langBody = "vi".toRequestBody("text/plain".toMediaTypeOrNull())
-
-                val res = apiService.testVoiceNotes(audioPart, titleBody, langBody)
-                if (res.isSuccessful && res.body() != null) {
-                    _voiceTestResult.value = res.body()
-                } else {
-                    _errorMessage.value = "Lỗi khi xử lý ghi chú giọng nói: ${res.code()} - ${res.message()}"
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Lỗi kiểm thử giọng nói: ${e.message}"
-            } finally {
-                _isVoiceTesting.value = false
-            }
-        }
-    }
-
-    fun checkVoiceprintStatus(courseId: Long = _selectedCourseId.value) {
-        viewModelScope.launch {
-            try {
-                val res = apiService.getVoiceprint(courseId)
-                if (res.isSuccessful && res.body() != null) {
-                    _voiceprintStatus.value = res.body()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "checkVoiceprintStatus error: ${e.message}")
-            }
-        }
-    }
-
-    fun enrollTeacherVoice(
-        context: Context,
-        audioUri: Uri,
-        lecturerName: String = "",
-        courseId: Long = _selectedCourseId.value,
-        onSuccess: (VoiceprintEnrollResponse) -> Unit = {}
-    ) {
-        viewModelScope.launch {
-            _isEnrollingVoice.value = true
-            _errorMessage.value = null
-            try {
-                val audioPart = uriToMultipartPart(context, audioUri, "sample_audio")
-                val nameBody = if (lecturerName.isNotBlank()) {
-                    lecturerName.toRequestBody("text/plain".toMediaTypeOrNull())
-                } else null
-                val res = apiService.enrollVoiceprint(courseId, audioPart, nameBody)
-                if (res.isSuccessful && res.body() != null) {
-                    val body = res.body()!!
-                    _voiceprintStatus.value = VoiceprintStatusResponse(
-                        hasVoiceprint = true,
-                        voiceprintId = body.voiceprintId,
-                        courseId = body.courseId,
-                        lecturerName = body.lecturerName,
-                        embeddingDim = body.embeddingDim,
-                        cosineThreshold = body.cosineThreshold
-                    )
-                    onSuccess(body)
-                } else {
-                    _errorMessage.value = "Lỗi đăng ký giọng: ${res.code()} - ${res.message()}"
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Lỗi gửi mẫu giọng: ${e.message}"
-            } finally {
-                _isEnrollingVoice.value = false
-            }
-        }
-    }
-
     // =========================================================================
-    // HÀM XỬ LÝ BATCH UPLOAD (SLIDE + AUDIO)
-    // =========================================================================
-    fun analyzeUploadedPair(
-        context: Context,
-        slideUri: Uri,
-        audioUri: Uri,
-        languageMode: LectureLanguageMode = _languageMode.value,
-        onDone: () -> Unit = {}
-    ) {
-        viewModelScope.launch {
-            _isAnalyzingBatch.value = true
-            _isLoading.value = true
-            try {
-                val slidePart = uriToMultipartPart(context, slideUri, "slide_file")
-                val audioPart = uriToMultipartPart(context, audioUri, "audio_file")
-                val courseIdBody = _selectedCourseId.value.toString().toRequestBody("text/plain".toMediaTypeOrNull())
-                val titleBody = getFileName(context, slideUri).toRequestBody("text/plain".toMediaTypeOrNull())
-                val langBody = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull())
-
-                val res = apiService.uploadLecturePair(
-                    courseId = courseIdBody,
-                    title = titleBody,
-                    language = langBody,
-                    slideFile = slidePart,
-                    audioFile = audioPart
-                )
-
-                if (res.isSuccessful && res.body() != null) {
-                    val body = res.body()!!
-                    _currentLectureId.value = body.lectureId
-                    _currentLectureTitle.value = body.title
-                    _inlinePages.value = mapDtoToAnnotatedPages(body.pages)
-                    _generalNotes.value = body.generalNotes ?: emptyList()
-                    onDone()
-                } else {
-                    _errorMessage.value = "Phân tích bài giảng thất bại từ phía máy chủ."
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Lỗi khi phân tích tệp: ${e.message}"
-            } finally {
-                _isAnalyzingBatch.value = false
-                _isLoading.value = false
-            }
-        }
-    }
-
-    fun setLanguageMode(mode: LectureLanguageMode) {
-        _languageMode.value = mode
-    }
-
-    // =========================================================================
-    // CÁC HÀM MAP DTO & UTILS
-    // =========================================================================
-    private fun inferNoteCategory(rawCategory: String?, text: String): String {
-        val cleaned = rawCategory?.trim()?.lowercase()
-        if (cleaned == "worked_example" || cleaned == "exam_tip") {
-            return cleaned
-        }
-        val lower = text.trim().lowercase()
-        if (
-            lower.startsWith("lưu ý") ||
-            lower.startsWith("mẹo") ||
-            lower.startsWith("cảnh báo") ||
-            lower.contains("bắt buộc") ||
-            lower.contains("tránh lỗi") ||
-            lower.contains("cẩn thận") ||
-            lower.contains("hay ra thi")
-        ) {
-            return "exam_tip"
-        }
-        if (
-            lower.startsWith("ví dụ") ||
-            lower.startsWith("thực hành") ||
-            lower.startsWith("minh họa") ||
-            lower.contains("ví dụ thực tế")
-        ) {
-            return "worked_example"
-        }
-        return if (cleaned == "core_explanation") cleaned else "core_explanation"
-    }
-
-    private fun mapDtoToAnnotatedPages(dtoPages: List<AnnotatedSlidePageDto>): List<AnnotatedSlidePageUi> {
-        return dtoPages.map { p ->
-            val mappedBlocks = p.blocks.map { b ->
-                SlideDocumentBlockUi(
-                    blockId = b.blockId,
-                    kind = b.kind,
-                    originalSlideText = b.originalSlideText,
-                    isCurrentlySpoken = b.isCurrentlySpoken,
-                    isMarkedConfused = b.isMarkedConfused,
-                    inlineNotes = b.inlineNotes.map { n ->
-                        InlineLecturerNote(
-                            id = n.id,
-                            explanationText = n.explanationText,
-                            timestampSec = n.timestampSec,
-                            timestampLabel = n.timestampLabel.ifEmpty { formatSeconds(n.timestampSec) },
-                            category = inferNoteCategory(n.category, n.explanationText),
-                            evidenceQuote = n.evidenceQuote ?: "",
-                            isEdited = n.isEdited == true,
-                        )
-                    },
-                    highlights = b.highlights.map { h ->
-                        InlineConceptHighlight(
-                            term = h.term,
-                            sourceType = if (h.sourceType.equals("previous_lecture", true))
-                                HighlightSourceType.PREVIOUS_LECTURE else HighlightSourceType.ACADEMIC_INTERNET,
-                            sourceLabel = h.sourceLabel,
-                            explanation = h.explanation
-                        )
-                    }
-                )
-            }
-            val resolvedTimeRange = p.timeRangeLabel?.takeIf { it.isNotBlank() } ?: run {
-                val noteTimes = mappedBlocks.flatMap { it.inlineNotes }
-                    .map { it.timestampSec }
-                    .filter { it > 0f }
-                if (noteTimes.isEmpty()) {
-                    ""
-                } else {
-                    val minSec = noteTimes.minOrNull() ?: 0f
-                    val maxSec = noteTimes.maxOrNull() ?: 0f
-                    val startStr = formatSeconds(minSec)
-                    val endStr = formatSeconds(maxSec)
-                    if (maxSec > minSec && endStr != startStr) "$startStr – $endStr" else startStr
-                }
-            }
-            AnnotatedSlidePageUi(
-                pageNumber = p.pageNumber,
-                slideTitle = p.slideTitle,
-                timeRangeLabel = resolvedTimeRange,
-                blocks = mappedBlocks,
-            )
-        }
-    }
-
-    private fun uriToMultipartPart(context: Context, uri: Uri, partName: String): MultipartBody.Part {
-        val contentResolver = context.contentResolver
-        val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
-        val fileName = getFileName(context, uri) ?: "upload_file"
-        val inputStream = contentResolver.openInputStream(uri)
-            ?: throw IllegalArgumentException("Không thể mở đường dẫn tệp")
-        val tempFile = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$fileName")
-        tempFile.outputStream().use { out -> inputStream.copyTo(out) }
-        val reqFile = tempFile.asRequestBody(mimeType.toMediaTypeOrNull())
-        return MultipartBody.Part.createFormData(partName, fileName, reqFile)
-    }
-
-    private fun getFileName(context: Context, uri: Uri): String {
-        var name = "file_${System.currentTimeMillis()}"
-        try {
-            val cursor = context.contentResolver.query(uri, null, null, null, null)
-            cursor?.use {
-                if (it.moveToFirst()) {
-                    val nameIndex = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex != -1) {
-                        name = it.getString(nameIndex)
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return name
-    }
-
-    private fun formatSeconds(sec: Float): String {
-        val total = sec.toInt()
-        val m = total / 60
-        val s = total % 60
-        return "%02d:%02d".format(m, s)
-    }
-
-    // =========================================================================
-    // CÁC HÀM TƯƠNG THÍCH CHO SCREEN 1, 2, 3
-    // =========================================================================
-    private fun mapSlides(slidesDto: List<SlideWorkspaceDto>): List<SlideUi> {
-        return slidesDto.map { s ->
-            SlideUi(
-                id = s.id,
-                slideNumber = s.slideNumber,
-                extractedText = s.extractedText,
-                terms = s.termsJson,
-                startTimeSec = s.startTimeSec,
-                endTimeSec = s.endTimeSec,
-                confidenceScore = s.confidenceScore,
-                notes = s.notes.map { n ->
-                    NoteUi(
-                        id = n.id,
-                        slideId = n.slideId,
-                        bulletPoint = n.bulletPoint,
-                        noveltyScore = n.noveltyScore ?: 0.5f,
-                        isInstructorOralOnly = n.isInstructorOralOnly,
-                        verbatimQuote = n.verbatimQuote ?: "",
-                        startTimeSec = n.startTimeSec,
-                        endTimeSec = n.endTimeSec
-                    )
-                },
-                crossChapterLinks = s.crossChapterLinks?.map { c ->
-                    CrossChapterLinkUiModel(
-                        conceptId = c.conceptId,
-                        conceptNameVi = c.conceptNameVi,
-                        conceptNameEn = c.conceptNameEn,
-                        linkDirection = c.linkDirection,
-                        targetLectureId = c.targetLectureId,
-                        targetLectureOrder = c.targetLectureOrder,
-                        targetLectureTitle = c.targetLectureTitle,
-                        targetSlideNumber = c.targetSlideNumber,
-                        targetTimestampSec = c.targetTimestampSec,
-                        badgeText = c.badgeText
-                    )
-                } ?: emptyList()
-            )
-        }
-    }
-
-    fun loadAllData(courseId: Long = 1L, lectureId: Long? = null) {
-        viewModelScope.launch {
-            _isLoading.value = true
-            _errorMessage.value = null
-            var fallbackLectureId = lectureId ?: _currentLectureId.value
-            try {
-                loadCourses()
-                loadSlideVault(courseId)
-
-                // 0. Tải danh mục Bài giảng của môn học trước để chọn đúng lecture thuộc môn này
-                var lecturesLoadedFromServer = false
-                try {
-                    val lecRes = apiService.getCourseLectures(courseId)
-                    if (lecRes.isSuccessful && lecRes.body() != null) {
-                        lecturesLoadedFromServer = true
-                        _chapters.value = lecRes.body()!!.lectures.map {
-                            ChapterUiModel(
-                                id = it.id,
-                                title = it.title,
-                                slideCount = it.slideCount
-                            )
-                        }
-                    }
-                } catch (_: Exception) {}
-
-                val resolvedLectureId: Long? = when {
-                    lecturesLoadedFromServer && _chapters.value.isEmpty() -> null
-                    lectureId != null && (_chapters.value.isEmpty() || _chapters.value.any { it.id == lectureId }) -> lectureId
-                    else -> _chapters.value.lastOrNull()?.id ?: _chapters.value.firstOrNull()?.id ?: 1L
-                }
-
-                if (resolvedLectureId != null) {
-                    fallbackLectureId = resolvedLectureId
-                    _currentLectureId.value = resolvedLectureId
-                    loadLectureInlineNotes(resolvedLectureId)
-
-                    // 1. Tải workspace & danh sách slide
-                    val workspaceRes = apiService.getLectureWorkspace(resolvedLectureId)
-                    if (workspaceRes.isSuccessful && workspaceRes.body() != null) {
-                        val body = workspaceRes.body()!!
-                        _slides.value = mapSlides(body.slides)
-                        val matchedTitle = _chapters.value.find { it.id == resolvedLectureId }?.title
-                            ?: (body.lecture["title"] as? String)
-                            ?: "Bài giảng #$resolvedLectureId"
-                        _currentLectureTitle.value = matchedTitle
-                        _currentSlideIndex.value = 0
-                        _isOfflineMode.value = false
-                        saveLectureOfflineCache(lectureId = resolvedLectureId, title = matchedTitle, workspace = body)
-                    }
-                } else {
-                    _slides.value = emptyList()
-                    _inlinePages.value = emptyList()
-                    _generalNotes.value = emptyList()
-                    val courseName = _courses.value.find { it.id == courseId }?.name ?: "Môn học"
-                    _currentLectureTitle.value = "$courseName • Chưa có bài giảng"
-                    _currentSlideIndex.value = 0
-                }
-
-                // 2. Tải Knowledge Graph
-                val graphRes = apiService.getCourseKnowledgeGraph(courseId)
-                if (graphRes.isSuccessful && graphRes.body() != null) {
-                    val body = graphRes.body()!!
-                    val nodeList = body.concepts.mapIndexed { idx, c ->
-                        ConceptNodeUi(
-                            id = c.id,
-                            canonicalNameVi = c.canonicalNameVi,
-                            canonicalNameEn = c.canonicalNameEn,
-                            aliases = c.aliasesJson,
-                            firstIntroducedLectureId = c.firstIntroducedLectureId,
-                            firstIntroducedSlideNo = c.firstIntroducedSlideNo,
-                            definedOrderIndex = c.definedOrderIndex,
-                            definitionSummary = c.definitionSummary,
-                            layerY = (c.firstIntroducedLectureId - 1) / 4f,
-                            orderX = (idx % 4 + 1) / 5f,
-                            hasViolation = c.isUsedBeforeDefined
-                        )
-                    }
-                    val edgeList = body.relations.map { r ->
-                        ConceptEdgeUi(
-                            sourceConceptId = r.sourceConceptId,
-                            targetConceptId = r.targetConceptId,
-                            relationType = r.relationType,
-                            weight = r.weight,
-                            evidenceQuote = r.evidenceQuote,
-                            isUsedBeforeDefinedViolation = r.isUsedBeforeDefinedViolation
-                        )
-                    }
-                    _nodes.value = nodeList
-                    _edges.value = edgeList
-                }
-
-                // 3. Tải Từ điển sống
-                val dictRes = apiService.getCourseDictionary(courseId)
-                if (dictRes.isSuccessful && dictRes.body() != null) {
-                    val entries = dictRes.body()!!.dictionaryList.map { d ->
-                        CourseDictionaryItemUi(
-                            id = d.id,
-                            canonicalNameVi = d.canonicalNameVi,
-                            canonicalNameEn = d.canonicalNameEn,
-                            aliases = d.aliases ?: emptyList(),
-                            definitionSummary = d.definitionSummary ?: "",
-                            abstractnessScore = d.abstractnessScore,
-                            aiDeepExplanation = d.aiDeepExplanation ?: "",
-                            intuitionExample = d.intuitionExample ?: "",
-                            firstIntroducedLectureId = d.firstIntroducedLectureId ?: 1,
-                            firstIntroducedSlideNo = d.firstIntroducedSlideNo ?: 1,
-                            referencesCount = d.referencesCount
-                        )
-                    }
-                    _dictionaryEntries.value = entries
-                }
-
-                // 4. Đồng bộ Mindmap tri thức 3 cấp theo môn học
-                refreshCourseMindmapSuspend(courseId)
-
-                // 5. Đồng bộ Kho Từ điển sống theo môn học
-                loadSavedLivingEntriesSuspend(courseId)
-            } catch (e: Exception) {
-                Log.e(TAG, "loadAllData error", e)
-                if (!applyOfflineCacheIfAvailable(fallbackLectureId)) {
-                    _errorMessage.value = "Lỗi kết nối máy chủ StudyAI: ${e.localizedMessage ?: e.message ?: e.javaClass.simpleName}"
-                }
-                val fallbackBranches = buildFallbackMindmapBranches(courseId)
-                if (fallbackBranches.isNotEmpty()) {
-                    val cName = _courses.value.find { it.id == courseId }?.name ?: _mindmapState.value.courseName
-                    _mindmapState.value = _mindmapState.value.copy(
-                        courseId = courseId,
-                        courseName = cName,
-                        branches = fallbackBranches,
-                    )
-                }
-                val cachedLiving = loadLivingDictionaryCache(courseId)
-                if (cachedLiving.isNotEmpty()) {
-                    _savedLivingEntries.value = cachedLiving
-                }
-            } finally {
-                _isLoading.value = false
-            }
-        }
-    }
-
-    // =========================================================================
-    // HÀM XỬ LÝ MINDMAP TRI THỨC 3 CẤP (MÀN HÌNH 3)
+    // MINDMAP 3 CẤP
     // =========================================================================
     fun setMindmapZoom(zoom: Float) {
         _mindmapState.value = _mindmapState.value.copy(zoomScale = zoom.coerceIn(0.75f, 1.75f))
@@ -1427,11 +816,7 @@ class StudyAiViewModel(
         )
         if (branchId.toLongOrNull() == null) return
         viewModelScope.launch {
-            try {
-                apiService.markMindmapBranchSeen(branchId)
-            } catch (e: Exception) {
-                Log.w(TAG, "markMindmapBranchSeen failed: ${e.message}")
-            }
+            runCatching { apiService.markMindmapBranchSeen(branchId) }
         }
     }
 
@@ -1462,14 +847,8 @@ class StudyAiViewModel(
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "toggleMindmapLeafMastery failed: ${e.message}")
+                Log.w(TAG, "toggleMindmapLeafMastery error: ${e.message}")
             }
-        }
-    }
-
-    fun refreshCourseMindmap(courseId: Long = _selectedCourseId.value) {
-        viewModelScope.launch {
-            refreshCourseMindmapSuspend(courseId)
         }
     }
 
@@ -1493,7 +872,7 @@ class StudyAiViewModel(
                             MindmapLeafNode(
                                 id = lf.id.ifBlank { "lf_${idx}_$lIdx" },
                                 title = lf.title,
-                                slideRef = lf.slideRef.ifBlank { "Slide ${lf.slideNumber}" },
+                                slideRef = lf.slideRef.ifBlank { "Trang ${lf.slideNumber}" },
                                 lectureId = if (lf.lectureId > 0L) lf.lectureId else br.lectureId,
                                 slideNumber = lf.slideNumber.coerceAtLeast(1),
                                 timestampSec = lf.timestampSec.coerceAtLeast(0),
@@ -1503,23 +882,20 @@ class StudyAiViewModel(
                         },
                     )
                 }
-                val finalBranches = if (mappedBranches.isNotEmpty()) mappedBranches else buildFallbackMindmapBranches(courseId)
                 _mindmapState.value = _mindmapState.value.copy(
                     courseId = courseId,
                     courseName = body.courseName.ifBlank { localCourseName },
-                    branches = finalBranches,
+                    branches = if (mappedBranches.isNotEmpty()) mappedBranches else buildFallbackMindmapBranches(courseId),
                 )
                 return
             }
         } catch (e: Exception) {
             Log.w(TAG, "getCourseMindmap fallback: ${e.message}")
         }
-
-        val fallback = buildFallbackMindmapBranches(courseId)
         _mindmapState.value = _mindmapState.value.copy(
             courseId = courseId,
             courseName = localCourseName,
-            branches = fallback,
+            branches = buildFallbackMindmapBranches(courseId),
         )
     }
 
@@ -1532,12 +908,12 @@ class StudyAiViewModel(
             byPage.entries.sortedBy { it.key }.take(8).mapIndexed { idx, (pageNum, blocks) ->
                 val head = blocks.firstOrNull { it.kind.equals("heading", true) }?.text
                     ?: blocks.firstOrNull()?.text
-                    ?: "Slide $pageNum"
+                    ?: "Trang $pageNum"
                 val detail = blocks.filter { it.text != head }.take(2).joinToString(" • ") { it.text }
                 MindmapLeafNode(
                     id = "tmp_leaf_${uploaded.id}_$idx",
                     title = head.take(90),
-                    slideRef = "Slide $pageNum",
+                    slideRef = "Trang $pageNum",
                     lectureId = 0L,
                     slideNumber = pageNum,
                     timestampSec = 0,
@@ -1550,11 +926,11 @@ class StudyAiViewModel(
                 MindmapLeafNode(
                     id = "tmp_leaf_${uploaded.id}_0",
                     title = cleanTitle,
-                    slideRef = "Slide 1",
+                    slideRef = "Trang 1",
                     lectureId = 0L,
                     slideNumber = 1,
                     timestampSec = 0,
-                    summary = "${uploaded.pageCount} trang slide mới nạp vào kho",
+                    summary = "${uploaded.pageCount} trang tài liệu mới nạp",
                     isMastered = false,
                 )
             )
@@ -1574,251 +950,53 @@ class StudyAiViewModel(
 
     private fun buildFallbackMindmapBranches(courseId: Long): List<MindmapBranch> {
         val tones = BranchTone.values()
-        val branches = mutableListOf<MindmapBranch>()
-        if (_chapters.value.isNotEmpty()) {
-            _chapters.value.forEachIndexed { idx, ch ->
-                val chTitleClean = ch.title.substringBeforeLast(".")
-                val branchTitle = if (chTitleClean.startsWith("Bài", ignoreCase = true)) {
-                    chTitleClean
-                } else {
-                    "Bài #${ch.id} • $chTitleClean"
-                }
-                val chLeaves = if (ch.id == _currentLectureId.value && _inlinePages.value.isNotEmpty()) {
-                    _inlinePages.value.take(8).mapIndexed { pIdx, p ->
-                        val head = p.slideTitle.ifBlank { p.blocks.firstOrNull()?.originalSlideText ?: "Slide ${p.pageNumber}" }
-                        val firstTs = p.blocks.flatMap { it.inlineNotes }.firstOrNull()?.timestampSec?.toInt() ?: 0
-                        val summary = p.blocks.filter { it.originalSlideText != head }.take(2)
-                            .joinToString(" • ") { it.originalSlideText }
-                            .ifBlank { head }
-                        MindmapLeafNode(
-                            id = "fb_${ch.id}_${p.pageNumber}_$pIdx",
-                            title = head.take(90),
-                            slideRef = "Slide ${p.pageNumber}",
-                            lectureId = ch.id,
-                            slideNumber = p.pageNumber,
-                            timestampSec = firstTs,
-                            summary = summary,
-                            isMastered = pIdx == 0,
-                        )
-                    }
-                } else {
-                    val matchingNodes = _nodes.value.filter { it.firstIntroducedLectureId.toLong() == ch.id }
-                    if (matchingNodes.isNotEmpty()) {
-                        matchingNodes.take(8).map { n ->
-                            MindmapLeafNode(
-                                id = "fb_node_${n.id}",
-                                title = n.canonicalNameVi,
-                                slideRef = "Slide ${n.firstIntroducedSlideNo}",
-                                lectureId = ch.id,
-                                slideNumber = n.firstIntroducedSlideNo.coerceAtLeast(1),
-                                timestampSec = 0,
-                                summary = n.definitionSummary,
-                                isMastered = !n.hasViolation,
-                            )
-                        }
-                    } else {
-                        listOf(
-                            MindmapLeafNode(
-                                id = "fb_ch_${ch.id}",
-                                title = chTitleClean,
-                                slideRef = if (ch.slideCount > 1) "Slide 1–${ch.slideCount}" else "Slide 1",
-                                lectureId = ch.id,
-                                slideNumber = 1,
-                                timestampSec = 0,
-                                summary = "${ch.slideCount} trang bài giảng thuộc khóa #$courseId",
-                                isMastered = false,
-                            )
-                        )
-                    }
-                }
-                branches.add(
-                    MindmapBranch(
-                        id = "fb_br_${ch.id}",
+        return _chapters.value.mapIndexed { idx, ch ->
+            val chTitleClean = ch.title.substringBeforeLast(".")
+            val leaves = if (ch.id == _currentLectureId.value && _inlinePages.value.isNotEmpty()) {
+                _inlinePages.value.take(8).mapIndexed { pIdx, p ->
+                    val head = p.slideTitle.ifBlank { p.blocks.firstOrNull()?.originalSlideText ?: "Trang ${p.pageNumber}" }
+                    val firstTs = p.blocks.flatMap { it.inlineNotes }.firstOrNull()?.timestampSec?.toInt() ?: 0
+                    val summary = p.blocks.filter { it.originalSlideText != head }.take(2)
+                        .joinToString(" • ") { it.originalSlideText }.ifBlank { head }
+                    MindmapLeafNode(
+                        id = "fb_${ch.id}_${p.pageNumber}_$pIdx",
+                        title = head.take(90),
+                        slideRef = "Trang ${p.pageNumber}",
                         lectureId = ch.id,
-                        title = branchTitle,
-                        tone = tones[idx % tones.size],
-                        isNewlyAdded = false,
-                        leaves = chLeaves,
+                        slideNumber = p.pageNumber,
+                        timestampSec = firstTs,
+                        summary = summary,
+                        isMastered = false,
+                    )
+                }
+            } else {
+                listOf(
+                    MindmapLeafNode(
+                        id = "fb_ch_${ch.id}",
+                        title = chTitleClean,
+                        slideRef = if (ch.slideCount > 1) "Trang 1–${ch.slideCount}" else "Trang 1",
+                        lectureId = ch.id,
+                        slideNumber = 1,
+                        timestampSec = 0,
+                        summary = "${ch.slideCount} trang thuộc môn #$courseId",
+                        isMastered = false,
                     )
                 )
             }
-        }
-        return branches
-    }
-
-    fun switchCourse(courseId: Long) {
-        selectCourse(courseId)
-    }
-
-    fun switchLecture(lectureId: Long, targetSlideIdx: Int = 0, targetSec: Float? = null) {
-        viewModelScope.launch {
-            _isLoading.value = true
-            _errorMessage.value = null
-            try {
-                loadLectureInlineNotes(lectureId)
-                val workspaceRes = apiService.getLectureWorkspace(lectureId)
-                if (workspaceRes.isSuccessful && workspaceRes.body() != null) {
-                    val body = workspaceRes.body()!!
-                    val mapped = mapSlides(body.slides)
-                    _slides.value = mapped
-                    _currentLectureId.value = lectureId
-                    val matchedTitle = _chapters.value.find { it.id == lectureId }?.title
-                        ?: (body.lecture["title"] as? String)
-                        ?: "Chapter $lectureId"
-                    _currentLectureTitle.value = matchedTitle
-                    _currentSlideIndex.value = targetSlideIdx.coerceIn(0, (mapped.size - 1).coerceAtLeast(0))
-                    _targetAudioSec.value = targetSec
-                    _isOfflineMode.value = false
-                    saveLectureOfflineCache(lectureId = lectureId, title = matchedTitle, workspace = body)
-                }
-            } catch (e: Exception) {
-                if (!applyOfflineCacheIfAvailable(lectureId)) {
-                    _errorMessage.value = "Không thể chuyển chương: ${e.message}"
-                }
-            } finally {
-                _isLoading.value = false
-            }
-        }
-    }
-
-    fun jumpToChapterSlide(lectureId: Int, slideNumber: Int, timestampSec: Float) {
-        dismissConceptDetail()
-        val targetSlideIdx = (slideNumber - 1).coerceAtLeast(0)
-        _targetSlidePage.value = slideNumber.coerceAtLeast(1)
-        if (lectureId.toLong() == _currentLectureId.value) {
-            _currentSlideIndex.value = targetSlideIdx.coerceIn(0, (_slides.value.size - 1).coerceAtLeast(0))
-            if (timestampSec > 0f) {
-                _targetAudioSec.value = timestampSec
-            }
-        } else {
-            switchLecture(lectureId.toLong(), targetSlideIdx, if (timestampSec > 0f) timestampSec else null)
-        }
-    }
-
-    fun setSlideIndex(index: Int) {
-        _currentSlideIndex.value = index.coerceIn(0, (_slides.value.size - 1).coerceAtLeast(0))
-    }
-
-    fun clearTargetAudio() {
-        _targetAudioSec.value = null
-    }
-
-    fun requestScrollToSlide(pageNumber: Int) {
-        _targetSlidePage.value = pageNumber.coerceAtLeast(1)
-    }
-
-    fun clearTargetSlidePage() {
-        _targetSlidePage.value = null
-    }
-
-    fun loadConceptDetail(conceptId: Long) {
-        viewModelScope.launch {
-            try {
-                val res = apiService.getConceptDictionary(conceptId)
-                if (res.isSuccessful && res.body() != null) {
-                    val b = res.body()!!
-                    _selectedConceptDetail.value = LivingDictionaryUiModel(
-                        conceptId = b.conceptId,
-                        canonicalNameVi = b.canonicalNameVi,
-                        canonicalNameEn = b.canonicalNameEn,
-                        abstractnessScore = b.abstractnessScore,
-                        slideSkeletonContext = b.slideSkeletonContext,
-                        lecturerOralExplanation = b.lecturerOralExplanation ?: "",
-                        aiDeepExplanation = b.aiDeepExplanation ?: "",
-                        intuitionExample = b.intuitionExample,
-                        crossChapterLinks = b.crossChapterLinks.map { c ->
-                            CrossChapterLinkUiModel(
-                                conceptId = c.conceptId,
-                                conceptNameVi = c.conceptNameVi,
-                                conceptNameEn = c.conceptNameEn,
-                                linkDirection = c.linkDirection,
-                                targetLectureId = c.targetLectureId,
-                                targetLectureOrder = c.targetLectureOrder,
-                                targetLectureTitle = c.targetLectureTitle,
-                                targetSlideNumber = c.targetSlideNumber,
-                                targetTimestampSec = c.targetTimestampSec,
-                                badgeText = c.badgeText
-                            )
-                        },
-                        externalReferences = b.externalReferences.map { r ->
-                            ExternalReferenceUiModel(
-                                id = r.id,
-                                title = r.title,
-                                url = r.url,
-                                sourceProvider = r.sourceProvider,
-                                domainName = r.domainName,
-                                snippetSummary = r.snippetSummary,
-                                finalRankScore = r.finalRankScore,
-                                citationBadge = r.citationBadge
-                            )
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                _errorMessage.value = "Không thể tải chi tiết từ điển sống: ${e.message}"
-            }
-        }
-    }
-
-    fun dismissConceptDetail() {
-        _selectedConceptDetail.value = null
-    }
-
-    fun findAndLoadConceptByName(term: String) {
-        val cleanTerm = term.trim().lowercase()
-        val matched = _dictionaryEntries.value.find { entry ->
-            entry.canonicalNameVi.lowercase().contains(cleanTerm) ||
-            entry.canonicalNameEn.lowercase().contains(cleanTerm) ||
-            entry.aliases.any { it.lowercase().contains(cleanTerm) }
-        }
-        if (matched != null) {
-            loadConceptDetail(matched.id)
-        } else if (_dictionaryEntries.value.isNotEmpty()) {
-            loadConceptDetail(_dictionaryEntries.value.first().id)
+            MindmapBranch(
+                id = "fb_br_${ch.id}",
+                lectureId = ch.id,
+                title = chTitleClean,
+                tone = tones[idx % tones.size],
+                isNewlyAdded = false,
+                leaves = leaves,
+            )
         }
     }
 
     // =========================================================================
-    // HÀM XỬ LÝ TỪ ĐIỂN SỐNG TOÀN HỆ THỐNG (MÀN HÌNH 4)
+    // TỪ ĐIỂN SỐNG TOÀN HỆ THỐNG
     // =========================================================================
-    private fun TrustedSourceDocDto.toUiModel(): TrustedSourceDoc {
-        return TrustedSourceDoc(
-            domain = domain,
-            badge = badge,
-            title = title,
-            excerpt = excerpt,
-            url = url,
-        )
-    }
-
-    private fun TrustedSourceDoc.toDto(): TrustedSourceDocDto {
-        return TrustedSourceDocDto(
-            domain = domain,
-            badge = badge,
-            title = title,
-            excerpt = excerpt,
-            url = url,
-        )
-    }
-
-    private fun SavedLivingEntryDto.toUiModel(): SavedLivingEntry {
-        return SavedLivingEntry(
-            id = id,
-            term = term,
-            originLabel = originLabel.ifBlank { "Từ điển sống" },
-            lectureId = lectureId,
-            slideNumber = slideNumber,
-            contextQuote = contextQuote,
-            summary = aiExplanation,
-            isMastered = isMastered,
-            isNew = isNew,
-            codeExample = codeExample,
-            simpleFollowup = simpleFollowup,
-            pitfallFollowup = pitfallFollowup,
-            trustedSources = trustedSources.map { it.toUiModel() },
-        )
-    }
-
     private fun livingDictCacheFile(courseId: Long): File? {
         val ctx = appContext ?: return null
         return File(ctx.filesDir, "cache_living_dict_${courseId}.json")
@@ -1826,27 +1004,15 @@ class StudyAiViewModel(
 
     private fun saveLivingDictionaryCache(courseId: Long, entries: List<SavedLivingEntry>) {
         val file = livingDictCacheFile(courseId) ?: return
-        try {
-            val payload = LivingDictionaryCachePayload(
-                courseId = courseId,
-                entries = entries,
-                cachedAtMs = System.currentTimeMillis(),
-            )
-            file.writeText(gson.toJson(payload))
-        } catch (e: Exception) {
-            Log.w(TAG, "Không thể ghi cache Từ điển sống cho môn $courseId: ${e.message}")
-        }
+        runCatching { file.writeText(gson.toJson(LivingDictionaryCachePayload(courseId, entries))) }
     }
 
     private fun loadLivingDictionaryCache(courseId: Long): List<SavedLivingEntry> {
         val file = livingDictCacheFile(courseId) ?: return emptyList()
         if (!file.exists()) return emptyList()
-        return try {
+        return runCatching {
             gson.fromJson(file.readText(), LivingDictionaryCachePayload::class.java)?.entries ?: emptyList()
-        } catch (e: Exception) {
-            Log.w(TAG, "Không thể đọc cache Từ điển sống cho môn $courseId: ${e.message}")
-            emptyList()
-        }
+        }.getOrDefault(emptyList())
     }
 
     private suspend fun loadSavedLivingEntriesSuspend(courseId: Long) {
@@ -1862,9 +1028,7 @@ class StudyAiViewModel(
             Log.w(TAG, "loadSavedLivingEntriesSuspend error: ${e.message}")
         }
         val cached = loadLivingDictionaryCache(courseId)
-        if (cached.isNotEmpty()) {
-            _savedLivingEntries.value = cached
-        }
+        if (cached.isNotEmpty()) _savedLivingEntries.value = cached
     }
 
     fun loadSavedLivingEntries(courseId: Long = _selectedCourseId.value) {
@@ -1910,26 +1074,16 @@ class StudyAiViewModel(
         if (cleanTerm.isEmpty()) return
 
         val resolvedOrigin = originLabel?.takeIf { it.isNotBlank() }
-            ?: if (slideNumber != null) {
-                val cleanLec = _currentLectureTitle.value
-                    .replace(Regex("^Bài\\s*#?\\d+\\s*[•:\\-–]\\s*", RegexOption.IGNORE_CASE), "")
-                    .trim()
-                if (cleanLec.isNotBlank()) "Slide $slideNumber • $cleanLec" else "Slide $slideNumber"
-            } else {
-                "Từ điển sống"
-            }
-
+            ?: if (slideNumber != null) "Trang $slideNumber" else "Từ điển sống"
         val resolvedQuote = surroundingSentence.trim().ifBlank { cleanTerm }
-        val existingSaved = _savedLivingEntries.value.find {
-            it.term.equals(cleanTerm, ignoreCase = true)
-        }
+        val existingSaved = _savedLivingEntries.value.find { it.term.equals(cleanTerm, ignoreCase = true) }
 
         _isLookingUpLivingTerm.value = true
         _activeLivingLookup.value = LivingLookupResult(
             id = existingSaved?.id,
             term = cleanTerm,
             originLabel = resolvedOrigin,
-            lectureId = lectureId,
+            lectureId = lectureId?.takeIf { it > 0L },
             slideNumber = slideNumber,
             contextQuote = resolvedQuote,
             aiExplanation = existingSaved?.summary?.takeIf { it.isNotBlank() }
@@ -1942,15 +1096,16 @@ class StudyAiViewModel(
 
         viewModelScope.launch {
             try {
-                val req = LivingLookupRequestDto(
-                    courseId = courseId?.takeIf { it > 0L },
-                    lectureId = lectureId?.takeIf { it > 0L },
-                    slideNumber = slideNumber,
-                    selectedText = cleanTerm,
-                    surroundingSentence = resolvedQuote,
-                    originLabel = resolvedOrigin,
+                val res = apiService.lookupLivingTerm(
+                    LivingLookupRequestDto(
+                        courseId = courseId?.takeIf { it > 0L },
+                        lectureId = lectureId?.takeIf { it > 0L },
+                        slideNumber = slideNumber,
+                        selectedText = cleanTerm,
+                        surroundingSentence = resolvedQuote,
+                        originLabel = resolvedOrigin,
+                    )
                 )
-                val res = apiService.lookupLivingTerm(req)
                 if (res.isSuccessful && res.body() != null) {
                     val body = res.body()!!
                     val matchedSaved = _savedLivingEntries.value.find {
@@ -1960,12 +1115,11 @@ class StudyAiViewModel(
                         id = matchedSaved?.id,
                         term = body.term.ifBlank { cleanTerm },
                         originLabel = body.originLabel.ifBlank { resolvedOrigin },
-                        lectureId = body.lectureId ?: lectureId,
+                        lectureId = body.lectureId ?: lectureId?.takeIf { it > 0L },
                         slideNumber = body.slideNumber ?: slideNumber,
                         contextQuote = body.contextQuote.ifBlank { resolvedQuote },
                         aiExplanation = body.aiExplanation.ifBlank {
-                            matchedSaved?.summary
-                                ?: "Thuật ngữ \"$cleanTerm\" được sử dụng trong ngữ cảnh: $resolvedQuote."
+                            matchedSaved?.summary ?: "Thuật ngữ \"$cleanTerm\" xuất hiện trong: $resolvedQuote."
                         },
                         codeExample = body.codeExample,
                         simpleFollowup = body.simpleFollowup,
@@ -1973,30 +1127,16 @@ class StudyAiViewModel(
                         trustedSources = body.trustedSources.map { it.toUiModel() },
                     )
                 } else {
-                    val matchedCourseEntry = _dictionaryEntries.value.find {
-                        it.canonicalNameEn.equals(cleanTerm, ignoreCase = true) ||
-                            it.canonicalNameVi.equals(cleanTerm, ignoreCase = true)
-                    }
-                    val fallbackText = existingSaved?.summary
-                        ?: matchedCourseEntry?.aiDeepExplanation?.takeIf { it.isNotBlank() }
-                        ?: "Máy chủ phản hồi mã ${res.code()}. Ngữ cảnh gốc: \"$resolvedQuote\"."
                     _activeLivingLookup.value = _activeLivingLookup.value?.copy(
-                        aiExplanation = fallbackText,
-                        simpleFollowup = existingSaved?.simpleFollowup ?: matchedCourseEntry?.intuitionExample,
+                        aiExplanation = existingSaved?.summary
+                            ?: "Máy chủ phản hồi mã ${res.code()}. Ngữ cảnh gốc: \"$resolvedQuote\"."
                     )
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "lookupLivingTerm error: ${e.message}")
-                val matchedCourseEntry = _dictionaryEntries.value.find {
-                    it.canonicalNameEn.equals(cleanTerm, ignoreCase = true) ||
-                        it.canonicalNameVi.equals(cleanTerm, ignoreCase = true)
-                }
-                val fallbackText = existingSaved?.summary
-                    ?: matchedCourseEntry?.aiDeepExplanation?.takeIf { it.isNotBlank() }
-                    ?: "Không thể kết nối AI Gateway (${e.localizedMessage ?: "ngoại tuyến"}). Ngữ cảnh bạn vừa chọn: \"$resolvedQuote\"."
                 _activeLivingLookup.value = _activeLivingLookup.value?.copy(
-                    aiExplanation = fallbackText,
-                    simpleFollowup = existingSaved?.simpleFollowup ?: matchedCourseEntry?.intuitionExample,
+                    aiExplanation = existingSaved?.summary
+                        ?: "Không thể kết nối máy chủ AI. Ngữ cảnh bạn chọn: \"$resolvedQuote\"."
                 )
             } finally {
                 _isLookingUpLivingTerm.value = false
@@ -2011,39 +1151,34 @@ class StudyAiViewModel(
             val isExternal = result.originLabel == "Tra cứu ngoài ứng dụng"
             val reqCourseId = if (isExternal) null else activeCourseId.takeIf { it > 0L }
             try {
-                val req = SaveLivingEntryRequestDto(
-                    courseId = reqCourseId,
-                    lectureId = result.lectureId?.takeIf { it > 0L },
-                    slideNumber = result.slideNumber,
-                    originLabel = result.originLabel.ifBlank { "Từ điển sống" },
-                    term = result.term,
-                    contextQuote = result.contextQuote,
-                    aiExplanation = result.aiExplanation,
-                    codeExample = result.codeExample,
-                    simpleFollowup = result.simpleFollowup,
-                    pitfallFollowup = result.pitfallFollowup,
-                    trustedSources = result.trustedSources.map { it.toDto() },
+                val res = apiService.saveLivingDictionaryEntry(
+                    SaveLivingEntryRequestDto(
+                        courseId = reqCourseId,
+                        lectureId = result.lectureId?.takeIf { it > 0L },
+                        slideNumber = result.slideNumber,
+                        originLabel = result.originLabel.ifBlank { "Từ điển sống" },
+                        term = result.term,
+                        contextQuote = result.contextQuote,
+                        aiExplanation = result.aiExplanation,
+                        codeExample = result.codeExample,
+                        simpleFollowup = result.simpleFollowup,
+                        pitfallFollowup = result.pitfallFollowup,
+                        trustedSources = result.trustedSources.map { it.toDto() },
+                    )
                 )
-                val res = apiService.saveLivingDictionaryEntry(req)
                 if (res.isSuccessful && res.body() != null) {
                     val savedUi = res.body()!!.toUiModel()
                     val updatedList = listOf(savedUi) + _savedLivingEntries.value.filterNot {
                         it.id == savedUi.id || it.term.equals(savedUi.term, ignoreCase = true)
                     }
                     _savedLivingEntries.value = updatedList
-                    _activeLivingLookup.value = _activeLivingLookup.value?.let { current ->
-                        if (current.term.equals(savedUi.term, ignoreCase = true)) {
-                            current.copy(id = savedUi.id)
-                        } else current
+                    _activeLivingLookup.value = _activeLivingLookup.value?.let {
+                        if (it.term.equals(savedUi.term, ignoreCase = true)) it.copy(id = savedUi.id) else it
                     }
                     saveLivingDictionaryCache(activeCourseId, updatedList)
-                    appContext?.let { ctx ->
-                        if (!isExternal) {
-                            Toast.makeText(
-                                ctx,
-                                "Đã lưu \"${savedUi.term}\" vào Kho Từ điển sống",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                    if (!isExternal) {
+                        appContext?.let {
+                            Toast.makeText(it, "Đã lưu \"${savedUi.term}\" vào Từ điển sống", Toast.LENGTH_SHORT).show()
                         }
                     }
                     return@launch
@@ -2052,7 +1187,6 @@ class StudyAiViewModel(
                 Log.w(TAG, "saveLivingLookupToVault error: ${e.message}")
             }
 
-            // Fallback lưu cục bộ khi ngoại tuyến
             val localId = result.id ?: -System.currentTimeMillis()
             val localEntry = SavedLivingEntry(
                 id = localId,
@@ -2080,30 +1214,23 @@ class StudyAiViewModel(
 
     fun toggleSavedLivingMastery(entryId: Long) {
         val activeCourseId = _selectedCourseId.value
-        val updated = _savedLivingEntries.value.map { item ->
-            if (item.id == entryId) {
-                item.copy(isMastered = !item.isMastered, isNew = false)
-            } else item
+        val updated = _savedLivingEntries.value.map {
+            if (it.id == entryId) it.copy(isMastered = !it.isMastered, isNew = false) else it
         }
         _savedLivingEntries.value = updated
         saveLivingDictionaryCache(activeCourseId, updated)
-
         if (entryId <= 0L) return
         viewModelScope.launch {
-            try {
+            runCatching {
                 val res = apiService.toggleLivingEntryMastery(entryId)
                 if (res.isSuccessful && res.body() != null) {
-                    val body = res.body()!!
-                    val synced = _savedLivingEntries.value.map { item ->
-                        if (item.id == entryId) {
-                            item.copy(isMastered = body.isMastered, isNew = body.isNew)
-                        } else item
+                    val b = res.body()!!
+                    val synced = _savedLivingEntries.value.map {
+                        if (it.id == entryId) it.copy(isMastered = b.isMastered, isNew = b.isNew) else it
                     }
                     _savedLivingEntries.value = synced
                     saveLivingDictionaryCache(activeCourseId, synced)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "toggleSavedLivingMastery error: ${e.message}")
             }
         }
     }
@@ -2113,18 +1240,361 @@ class StudyAiViewModel(
         val remaining = _savedLivingEntries.value.filterNot { it.id == entryId }
         _savedLivingEntries.value = remaining
         saveLivingDictionaryCache(activeCourseId, remaining)
-
         if (_activeLivingLookup.value?.id == entryId) {
             _activeLivingLookup.value = _activeLivingLookup.value?.copy(id = null)
         }
-
         if (entryId <= 0L) return
         viewModelScope.launch {
+            runCatching { apiService.deleteLivingEntry(entryId) }
+        }
+    }
+
+    // =========================================================================
+    // FEYNMAN VOICE CHECK
+    // =========================================================================
+    fun evaluateFeynmanVoice(
+        context: Context,
+        audioUri: Uri,
+        vaultSlideId: Long? = null,
+        slideUri: Uri? = null,
+        lectureId: Long? = null,
+        languageMode: LectureLanguageMode = _languageMode.value,
+    ) {
+        viewModelScope.launch {
+            _isEvaluatingFeynman.value = true
+            _errorMessage.value = null
             try {
-                apiService.deleteLivingEntry(entryId)
+                val audioPart = uriToMultipartPart(context, audioUri, "audio_file")
+                val courseId = _selectedCourseId.value
+                val res = apiService.evaluateFeynmanVoice(
+                    audioFile = audioPart,
+                    courseId = courseId.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    vaultSlideId = vaultSlideId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    lectureId = lectureId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    slideFile = slideUri?.let { uriToMultipartPart(context, it, "slide_file") },
+                    language = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull()),
+                )
+                if (res.isSuccessful && res.body() != null) {
+                    _feynmanResult.value = res.body()
+                    if (slideUri != null && courseId > 0L) {
+                        loadSlideVaultSuspend(courseId)
+                    }
+                } else {
+                    val errText = runCatching { res.errorBody()?.string() }.getOrNull().orEmpty()
+                    _errorMessage.value = "Không thể chấm bài Feynman (${res.code()}): ${errText.take(120)}"
+                }
             } catch (e: Exception) {
-                Log.w(TAG, "deleteSavedLivingEntry error: ${e.message}")
+                Log.e(TAG, "evaluateFeynmanVoice error", e)
+                _errorMessage.value = "Lỗi chấm bài tự giảng lại: ${e.message}"
+            } finally {
+                _isEvaluatingFeynman.value = false
             }
         }
+    }
+
+    // =========================================================================
+    // KHO ĐỀ TRẮC NGHIỆM ÔN TẬP (COURSE QUIZ BANK)
+    // =========================================================================
+    private fun courseQuizzesCacheFile(courseId: Long): File? {
+        val ctx = appContext ?: return null
+        return File(ctx.filesDir, "cache_quizzes_${courseId}.json")
+    }
+
+    private fun saveCourseQuizzesCache(courseId: Long, quizzes: List<CourseQuizDto>) {
+        val file = courseQuizzesCacheFile(courseId) ?: return
+        runCatching { file.writeText(gson.toJson(CourseQuizzesCachePayload(courseId, quizzes))) }
+    }
+
+    private fun loadCourseQuizzesCache(courseId: Long): List<CourseQuizDto> {
+        val file = courseQuizzesCacheFile(courseId) ?: return emptyList()
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            gson.fromJson(file.readText(), CourseQuizzesCachePayload::class.java)?.quizzes ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun loadCourseQuizzesSuspend(courseId: Long) {
+        try {
+            val res = apiService.getCourseQuizzes(courseId)
+            if (res.isSuccessful && res.body() != null) {
+                val list = res.body()!!.quizzes
+                _courseQuizzes.value = list
+                saveCourseQuizzesCache(courseId, list)
+                return
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "loadCourseQuizzesSuspend error: ${e.message}")
+        }
+        val cached = loadCourseQuizzesCache(courseId)
+        if (cached.isNotEmpty()) _courseQuizzes.value = cached
+    }
+
+    fun generateQuizForLecture(lectureId: Long = _currentLectureId.value, questionCount: Int = 5) {
+        if (lectureId <= 0L) {
+            _errorMessage.value = "Hãy chọn hoặc tạo một bài học trước khi sinh đề ôn tập."
+            return
+        }
+        viewModelScope.launch {
+            _isGeneratingQuiz.value = true
+            _errorMessage.value = null
+            try {
+                val res = apiService.generateLectureQuiz(lectureId, GenerateQuizRequestDto(questionCount))
+                if (res.isSuccessful && res.body() != null) {
+                    val created = res.body()!!
+                    val courseId = _selectedCourseId.value
+                    val updated = listOf(created) + _courseQuizzes.value.filterNot { it.id == created.id }
+                    _courseQuizzes.value = updated
+                    saveCourseQuizzesCache(courseId, updated)
+                    _courses.value = _courses.value.map { c ->
+                        if (c.id == courseId) c.copy(quizCount = updated.size) else c
+                    }
+                    _activeQuizPracticeWrongOnly.value = false
+                    _activeQuiz.value = created
+                    appContext?.let {
+                        Toast.makeText(it, "Đã tạo & lưu \"${created.title}\"", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    _errorMessage.value = "Không thể tạo đề ôn tập (${res.code()})."
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "generateQuizForLecture error", e)
+                _errorMessage.value = "Lỗi khi sinh đề ôn tập: ${e.message}"
+            } finally {
+                _isGeneratingQuiz.value = false
+            }
+        }
+    }
+
+    fun openSavedQuiz(quiz: CourseQuizDto, wrongOnly: Boolean = false) {
+        _activeQuizPracticeWrongOnly.value = wrongOnly
+        _activeQuiz.value = quiz
+    }
+
+    fun dismissActiveQuiz() {
+        _activeQuiz.value = null
+        _activeQuizPracticeWrongOnly.value = false
+    }
+
+    fun submitQuiz(
+        quizId: Long,
+        answersMap: Map<Long, Int>,
+        onResult: (SubmitQuizResponseDto) -> Unit = {},
+    ) {
+        val currentQuiz = _courseQuizzes.value.find { it.id == quizId } ?: _activeQuiz.value ?: return
+        viewModelScope.launch {
+            _isSubmittingQuiz.value = true
+            try {
+                val reqItems = answersMap.entries.map { (qId, selIdx) ->
+                    QuizAnswerInputDto(questionId = qId, selectedIndex = selIdx)
+                }
+                val res = apiService.submitQuizAttempt(quizId, SubmitQuizRequestDto(reqItems))
+                if (res.isSuccessful && res.body() != null) {
+                    val result = res.body()!!
+                    val courseId = _selectedCourseId.value
+                    val updatedList = _courseQuizzes.value.map { if (it.id == quizId) result.quiz else it }
+                    _courseQuizzes.value = updatedList
+                    saveCourseQuizzesCache(courseId, updatedList)
+                    _activeQuiz.value = result.quiz
+                    if (result.mindmapUpdated || result.scorePercent >= 80) {
+                        refreshCourseMindmapSuspend(courseId)
+                    }
+                    onResult(result)
+                    return@launch
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "submitQuiz offline fallback: ${e.message}")
+            } finally {
+                _isSubmittingQuiz.value = false
+            }
+
+            var correct = 0
+            val gradedQuestions = currentQuiz.questions.map { q ->
+                val sel = answersMap[q.id]
+                val ok = sel != null && sel == q.correctIndex
+                if (ok) correct++
+                q.copy(lastSelectedIndex = sel, isLastCorrect = ok)
+            }
+            val total = gradedQuestions.size
+            val pct = if (total > 0) ((correct * 100f) / total).toInt() else 0
+            val localQuiz = currentQuiz.copy(
+                attemptCount = currentQuiz.attemptCount + 1,
+                lastScorePercent = pct,
+                bestScorePercent = maxOf(currentQuiz.bestScorePercent ?: 0, pct),
+                lastCorrectCount = correct,
+                questions = gradedQuestions,
+            )
+            val courseId = _selectedCourseId.value
+            val updatedList = _courseQuizzes.value.map { if (it.id == quizId) localQuiz else it }
+            _courseQuizzes.value = updatedList
+            saveCourseQuizzesCache(courseId, updatedList)
+            _activeQuiz.value = localQuiz
+            onResult(SubmitQuizResponseDto(localQuiz, correct, total, pct, false))
+        }
+    }
+
+    fun deleteQuiz(quizId: Long) {
+        val courseId = _selectedCourseId.value
+        val remaining = _courseQuizzes.value.filterNot { it.id == quizId }
+        _courseQuizzes.value = remaining
+        saveCourseQuizzesCache(courseId, remaining)
+        _courses.value = _courses.value.map { c ->
+            if (c.id == courseId) c.copy(quizCount = remaining.size) else c
+        }
+        if (_activeQuiz.value?.id == quizId) _activeQuiz.value = null
+        if (quizId <= 0L) return
+        viewModelScope.launch {
+            runCatching { apiService.deleteCourseQuiz(quizId) }
+        }
+    }
+
+    // =========================================================================
+    // HELPERS
+    // =========================================================================
+    private fun inferNoteCategory(rawCategory: String?, text: String): String {
+        val cleaned = rawCategory?.trim()?.lowercase()
+        if (cleaned == "worked_example" || cleaned == "exam_tip") return cleaned
+        val lower = text.trim().lowercase()
+        if (lower.startsWith("lưu ý") || lower.startsWith("mẹo") || lower.startsWith("cảnh báo") ||
+            lower.contains("bắt buộc") || lower.contains("tránh lỗi") || lower.contains("hay ra thi")
+        ) return "exam_tip"
+        if (lower.startsWith("ví dụ") || lower.startsWith("thực hành") || lower.startsWith("minh họa")) {
+            return "worked_example"
+        }
+        return "core_explanation"
+    }
+
+    private fun mapDtoToAnnotatedPages(dtoPages: List<AnnotatedSlidePageDto>): List<AnnotatedSlidePageUi> {
+        return dtoPages.map { p ->
+            val mappedBlocks = p.blocks.map { b ->
+                SlideDocumentBlockUi(
+                    blockId = b.blockId,
+                    kind = b.kind,
+                    originalSlideText = b.originalSlideText,
+                    isCurrentlySpoken = b.isCurrentlySpoken,
+                    isMarkedConfused = b.isMarkedConfused,
+                    inlineNotes = b.inlineNotes.map { n ->
+                        InlineLecturerNote(
+                            id = n.id,
+                            explanationText = n.explanationText,
+                            timestampSec = n.timestampSec,
+                            timestampLabel = n.timestampLabel.ifEmpty { formatSeconds(n.timestampSec) },
+                            category = inferNoteCategory(n.category, n.explanationText),
+                            evidenceQuote = n.evidenceQuote ?: "",
+                            isEdited = n.isEdited == true,
+                        )
+                    },
+                    highlights = b.highlights.map { h ->
+                        InlineConceptHighlight(
+                            term = h.term,
+                            sourceType = if (h.sourceType.equals("previous_lecture", true)) {
+                                HighlightSourceType.PREVIOUS_LECTURE
+                            } else {
+                                HighlightSourceType.ACADEMIC_INTERNET
+                            },
+                            sourceLabel = h.sourceLabel,
+                            explanation = h.explanation,
+                        )
+                    },
+                )
+            }
+            val resolvedTimeRange = p.timeRangeLabel?.takeIf { it.isNotBlank() } ?: run {
+                val noteTimes = mappedBlocks.flatMap { it.inlineNotes }.map { it.timestampSec }.filter { it > 0f }
+                if (noteTimes.isEmpty()) "" else {
+                    val sStr = formatSeconds(noteTimes.minOrNull() ?: 0f)
+                    val eStr = formatSeconds(noteTimes.maxOrNull() ?: 0f)
+                    if (eStr != sStr) "$sStr – $eStr" else sStr
+                }
+            }
+            AnnotatedSlidePageUi(
+                pageNumber = p.pageNumber,
+                slideTitle = p.slideTitle,
+                timeRangeLabel = resolvedTimeRange,
+                blocks = mappedBlocks,
+            )
+        }
+    }
+
+    private fun TrustedSourceDocDto.toUiModel() = TrustedSourceDoc(domain, badge, title, excerpt, url)
+    private fun TrustedSourceDoc.toDto() = TrustedSourceDocDto(domain, badge, title, excerpt, url)
+
+    private fun SavedLivingEntryDto.toUiModel() = SavedLivingEntry(
+        id = id,
+        term = term,
+        originLabel = originLabel.ifBlank { "Từ điển sống" },
+        lectureId = lectureId,
+        slideNumber = slideNumber,
+        contextQuote = contextQuote,
+        summary = aiExplanation,
+        isMastered = isMastered,
+        isNew = isNew,
+        codeExample = codeExample,
+        simpleFollowup = simpleFollowup,
+        pitfallFollowup = pitfallFollowup,
+        trustedSources = trustedSources.map { it.toUiModel() },
+    )
+
+    private fun inferMimeTypeFromFileName(fileName: String, rawMime: String?): String {
+        if (!rawMime.isNullOrBlank() && rawMime != "application/octet-stream") return rawMime
+        return when (fileName.substringAfterLast('.', "").lowercase()) {
+            "pdf" -> "application/pdf"
+            "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            "doc" -> "application/msword"
+            "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            "ppt" -> "application/vnd.ms-powerpoint"
+            "txt", "md" -> "text/plain"
+            "m4a", "mp4", "aac" -> "audio/mp4"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "webm" -> "audio/webm"
+            else -> rawMime ?: "application/octet-stream"
+        }
+    }
+
+    private fun uriToMultipartPart(context: Context, uri: Uri, partName: String): MultipartBody.Part {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val localPath = uri.path ?: throw IllegalArgumentException("Đường dẫn tệp ghi âm trống")
+            val localFile = File(localPath)
+            if (!localFile.exists()) throw IllegalArgumentException("Không tìm thấy tệp ghi âm tại: $localPath")
+            val fileName = localFile.name.ifBlank {
+                if (partName.contains("audio") || partName.contains("voice")) "recording.m4a" else "document.pdf"
+            }
+            val mimeType = inferMimeTypeFromFileName(fileName, null)
+            return MultipartBody.Part.createFormData(partName, fileName, localFile.asRequestBody(mimeType.toMediaTypeOrNull()))
+        }
+        val contentResolver = context.contentResolver
+        val fileName = getFileName(context, uri)
+        val mimeType = inferMimeTypeFromFileName(fileName, contentResolver.getType(uri))
+        val inputStream = contentResolver.openInputStream(uri)
+            ?: throw IllegalArgumentException("Không thể mở đường dẫn tệp")
+        val safeTempName = fileName.replace(Regex("[^a-zA-Z0-9._\\-À-ỹ]"), "_")
+        val tempFile = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTempName")
+        tempFile.outputStream().use { out -> inputStream.copyTo(out) }
+        return MultipartBody.Part.createFormData(partName, fileName, tempFile.asRequestBody(mimeType.toMediaTypeOrNull()))
+    }
+
+    private fun getFileName(context: Context, uri: Uri): String {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val fileNameFromPath = uri.path?.let { File(it).name }
+            if (!fileNameFromPath.isNullOrBlank()) return fileNameFromPath
+        }
+        var name = "file_${System.currentTimeMillis()}"
+        runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx != -1) {
+                        val cand = cursor.getString(idx)
+                        if (!cand.isNullOrBlank()) name = cand
+                    }
+                }
+            }
+        }
+        return name
+    }
+
+    private fun formatSeconds(sec: Float): String {
+        val total = sec.toInt().coerceAtLeast(0)
+        return "%02d:%02d".format(total / 60, total % 60)
     }
 }

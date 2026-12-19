@@ -468,7 +468,7 @@ fun LivingLookupBottomSheet(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = if (isAlreadySaved) "Đã lưu ✓" else "Lưu vào Từ điển",
+                        text = if (isAlreadySaved) "Đã lưu" else "Lưu vào Từ điển",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,

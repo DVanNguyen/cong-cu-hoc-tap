@@ -24,7 +24,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,11 +57,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Nạp Server URL đã lưu trong SharedPreferences (nếu có) trước khi gọi API
         ApiClient.init(applicationContext)
-
-        // Tải dữ liệu toàn hệ thống qua Backend API
-        viewModel.loadAllData(courseId = 1L, lectureId = null)
+        // Luôn tự động chọn đúng môn học thực tế đầu tiên từ Backend (không hardcode id = 1)
+        viewModel.loadAllData(courseId = null, lectureId = null)
 
         setContent {
             val systemDark = isSystemInDarkTheme()
@@ -75,145 +72,103 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background,
                 ) {
-                    val slides by viewModel.slides.collectAsState()
+                    val courses by viewModel.courses.collectAsState()
+                    val selectedCourseId by viewModel.selectedCourseId.collectAsState()
+                    val slideVault by viewModel.slideVault.collectAsState()
                     val chapters by viewModel.chapters.collectAsState()
                     val currentLectureId by viewModel.currentLectureId.collectAsState()
                     val currentLectureTitle by viewModel.currentLectureTitle.collectAsState()
-                    val currentSlideIndex by viewModel.currentSlideIndex.collectAsState()
+                    val inlinePages by viewModel.inlinePages.collectAsState()
                     val targetAudioSec by viewModel.targetAudioSec.collectAsState()
                     val targetSlidePage by viewModel.targetSlidePage.collectAsState()
-                    val nodes by viewModel.nodes.collectAsState()
-                    val edges by viewModel.edges.collectAsState()
                     val mindmapState by viewModel.mindmapState.collectAsState()
-                    val dictionaryEntries by viewModel.dictionaryEntries.collectAsState()
-                    val selectedConceptDetail by viewModel.selectedConceptDetail.collectAsState()
                     val savedLivingEntries by viewModel.savedLivingEntries.collectAsState()
                     val livingVaultFilter by viewModel.livingVaultFilter.collectAsState()
                     val activeLivingLookup by viewModel.activeLivingLookup.collectAsState()
                     val isLookingUpLivingTerm by viewModel.isLookingUpLivingTerm.collectAsState()
                     val isLoading by viewModel.isLoading.collectAsState()
                     val errorMessage by viewModel.errorMessage.collectAsState()
-                    val courses by viewModel.courses.collectAsState()
-                    val selectedCourseId by viewModel.selectedCourseId.collectAsState()
-                    val slideVault by viewModel.slideVault.collectAsState()
-                    val inlinePages by viewModel.inlinePages.collectAsState()
-                    val activeSpokenBlockId by viewModel.activeSpokenBlockId.collectAsState()
-                    val isRecording by viewModel.isRecording.collectAsState()
-                    val recordingElapsedSec by viewModel.recordingElapsedSec.collectAsState()
-                    val liveAmplitude by viewModel.liveAmplitude.collectAsState()
-                    val liveSessionState by viewModel.liveSessionState.collectAsState()
-                    val liveFeedItems by viewModel.liveFeedItems.collectAsState()
                     val isProcessingQueue by viewModel.isProcessingQueue.collectAsState()
                     val uploadProgress by viewModel.uploadProgress.collectAsState()
                     val uploadStatusText by viewModel.uploadStatusText.collectAsState()
-                    val voiceTestResult by viewModel.voiceTestResult.collectAsState()
-                    val isVoiceTesting by viewModel.isVoiceTesting.collectAsState()
-                    val voiceprintStatus by viewModel.voiceprintStatus.collectAsState()
-                    val isEnrollingVoice by viewModel.isEnrollingVoice.collectAsState()
+                    val feynmanResult by viewModel.feynmanResult.collectAsState()
+                    val isEvaluatingFeynman by viewModel.isEvaluatingFeynman.collectAsState()
+                    val courseQuizzes by viewModel.courseQuizzes.collectAsState()
+                    val activeQuiz by viewModel.activeQuiz.collectAsState()
+                    val activeQuizPracticeWrongOnly by viewModel.activeQuizPracticeWrongOnly.collectAsState()
+                    val isGeneratingQuiz by viewModel.isGeneratingQuiz.collectAsState()
+                    val isSubmittingQuiz by viewModel.isSubmittingQuiz.collectAsState()
                     val isOfflineMode by viewModel.isOfflineMode.collectAsState()
 
-                    LaunchedEffect(selectedCourseId) {
-                        viewModel.checkVoiceprintStatus(selectedCourseId)
-                    }
-
-                    if (isLoading && slides.isEmpty() && nodes.isEmpty() && dictionaryEntries.isEmpty() && inlinePages.isEmpty()) {
+                    if (isLoading && courses.isEmpty() && inlinePages.isEmpty() && savedLivingEntries.isEmpty()) {
                         StudyAiLoadingScreen()
                     } else {
                         MainStudyAiScreen(
                             currentLectureId = currentLectureId,
                             currentLectureTitle = currentLectureTitle,
                             chapters = chapters,
-                            onSelectLecture = { id -> viewModel.switchLecture(id, 0, null) },
-                            sampleSlides = slides,
-                            currentSlideIdx = currentSlideIndex,
-                            onSlideIdxChange = { idx -> viewModel.setSlideIndex(idx) },
+                            onSelectLecture = { id -> viewModel.switchLecture(id) },
                             targetAudioSec = targetAudioSec,
                             onClearTargetAudio = { viewModel.clearTargetAudio() },
                             targetSlidePage = targetSlidePage,
                             onClearTargetSlidePage = { viewModel.clearTargetSlidePage() },
-                            sampleNodes = nodes,
-                            sampleEdges = edges,
                             mindmapState = mindmapState,
                             onMindmapZoomChange = { viewModel.setMindmapZoom(it) },
                             onMindmapFilterChange = { viewModel.setMindmapFilter(it) },
                             onMindmapSearchQueryChange = { viewModel.setMindmapSearchQuery(it) },
                             onToggleMindmapLeafMastery = { viewModel.toggleMindmapLeafMastery(it) },
                             onMarkMindmapBranchSeen = { viewModel.markMindmapBranchSeen(it) },
-                            dictionaryEntries = dictionaryEntries,
-                            selectedConceptDetail = selectedConceptDetail,
-                            onJumpToSlide = { lectureId, slideNo ->
-                                viewModel.jumpToChapterSlide(lectureId, slideNo, 0f)
-                            },
-                            onSelectConcept = { conceptId ->
-                                viewModel.loadConceptDetail(conceptId)
-                            },
-                            onSelectTerm = { term ->
-                                viewModel.findAndLoadConceptByName(term)
-                            },
-                            onDismissConceptDetail = {
-                                viewModel.dismissConceptDetail()
-                            },
-                            onNavigateToChapterSlide = { targetLectureId, targetSlideNo, targetSec ->
-                                viewModel.jumpToChapterSlide(targetLectureId, targetSlideNo, targetSec)
-                            },
-                            onSelectCourse = { courseId ->
-                                viewModel.switchCourse(courseId)
-                            },
-                            isDarkTheme = isDarkTheme,
-                            onToggleDarkTheme = { darkThemeOverride = !isDarkTheme },
-                            selectedLanguageMode = selectedLanguageMode,
-                            onLanguageModeChange = { mode ->
-                                selectedLanguageMode = mode
-                                viewModel.setLanguageMode(mode)
-                            },
-                            errorMessage = errorMessage,
-                            onRetryLoad = {
-                                viewModel.loadAllData(courseId = selectedCourseId, lectureId = currentLectureId)
+                            onNavigateToChapterSlide = { lecId, slideNo, sec ->
+                                viewModel.jumpToChapterSlide(lecId, slideNo, sec)
                             },
                             courseList = courses,
                             selectedCourseId = selectedCourseId,
+                            onSelectCourse = { courseId -> viewModel.switchCourse(courseId) },
                             onAddCourse = { name, code, lecturer -> viewModel.addCourse(name, code, lecturer) },
                             onUpdateCourse = { c -> viewModel.updateCourse(c.id, c.name, c.code, c.lecturer) },
                             onDeleteCourse = { c -> viewModel.deleteCourse(c.id) },
                             slideVault = slideVault,
-                            onUploadSlideToVault = { uri -> viewModel.uploadSlideToVault(this@MainActivity, uri) },
                             inlinePages = inlinePages,
-                            activeSpokenBlockId = activeSpokenBlockId,
                             onToggleConfusedBlock = { blockId -> viewModel.toggleConfusedBlock(blockId) },
-                            isRecording = isRecording,
-                            recordingElapsedSec = recordingElapsedSec,
-                            liveAmplitude = liveAmplitude,
-                            liveSessionState = liveSessionState,
-                            liveFeedItems = liveFeedItems,
-                            onStartLiveFollow = { slide -> viewModel.startLiveFollowRecording(this@MainActivity, slide) },
-                            onStopLiveFollow = { refineFull -> viewModel.stopLiveFollowRecording(refineFull) },
-                            onMarkCurrentBlockConfused = { viewModel.markCurrentBlockConfused() },
                             isProcessingQueue = isProcessingQueue,
                             uploadProgress = uploadProgress,
                             uploadStatusText = uploadStatusText,
-                            onAnalyzeUploadedPair = { slideUri, audioUri ->
-                                viewModel.uploadAndTrackLecture(this@MainActivity, slideUri, audioUri, null, selectedLanguageMode)
+                            onCreateStudyNotes = { slideUri, audioUri, confusedTs ->
+                                viewModel.uploadAndTrackLecture(
+                                    context = this@MainActivity,
+                                    slideUri = slideUri,
+                                    audioUri = audioUri,
+                                    title = null,
+                                    languageMode = selectedLanguageMode,
+                                    confusedTimestampsSec = confusedTs,
+                                )
                             },
-                            voiceTestResult = voiceTestResult,
-                            isVoiceTesting = isVoiceTesting,
-                            onTestVoiceNotes = { uri ->
-                                viewModel.testVoiceOnlyNotes(this@MainActivity, uri)
+                            feynmanResult = feynmanResult,
+                            isEvaluatingFeynman = isEvaluatingFeynman,
+                            onEvaluateFeynmanVoice = { audioUri, vaultId, slideUri ->
+                                viewModel.evaluateFeynmanVoice(
+                                    context = this@MainActivity,
+                                    audioUri = audioUri,
+                                    vaultSlideId = vaultId,
+                                    slideUri = slideUri,
+                                    lectureId = if (vaultId == null && slideUri == null && currentLectureId > 0L) currentLectureId else null,
+                                    languageMode = selectedLanguageMode,
+                                )
                             },
-                            onDismissVoiceTestResult = {
-                                viewModel.clearVoiceTestResult()
-                            },
-                            voiceprintStatus = voiceprintStatus,
-                            isEnrollingVoice = isEnrollingVoice,
-                            onEnrollVoiceprint = { uri ->
-                                viewModel.enrollTeacherVoice(this@MainActivity, uri)
-                            },
+                            onDismissFeynmanResult = { viewModel.clearFeynmanResult() },
+                            courseQuizzes = courseQuizzes,
+                            activeQuiz = activeQuiz,
+                            activeQuizPracticeWrongOnly = activeQuizPracticeWrongOnly,
+                            isGeneratingQuiz = isGeneratingQuiz,
+                            isSubmittingQuiz = isSubmittingQuiz,
+                            onGenerateLectureQuiz = { lecId, count -> viewModel.generateQuizForLecture(lecId, count) },
+                            onOpenSavedQuiz = { quiz, wrongOnly -> viewModel.openSavedQuiz(quiz, wrongOnly) },
+                            onDismissActiveQuiz = { viewModel.dismissActiveQuiz() },
+                            onSubmitQuizAttempt = { quizId, answers -> viewModel.submitQuiz(quizId, answers) },
+                            onDeleteQuiz = { quizId -> viewModel.deleteQuiz(quizId) },
                             isOfflineCache = isOfflineMode,
-                            onUpdateInlineNote = { noteId, newText ->
-                                viewModel.updateInlineNote(noteId, newText)
-                            },
-                            onDeleteInlineNote = { noteId ->
-                                viewModel.deleteInlineNote(noteId)
-                            },
+                            onUpdateInlineNote = { noteId, newText -> viewModel.updateInlineNote(noteId, newText) },
+                            onDeleteInlineNote = { noteId -> viewModel.deleteInlineNote(noteId) },
                             onExportMarkdown = {
                                 viewModel.exportAndShareMarkdown(this@MainActivity, currentLectureId)
                             },
@@ -221,13 +176,13 @@ class MainActivity : ComponentActivity() {
                             livingVaultFilter = livingVaultFilter,
                             activeLivingLookup = activeLivingLookup,
                             isLookingUpLivingTerm = isLookingUpLivingTerm,
-                            onLivingVaultFilterChange = { filter -> viewModel.setLivingVaultFilter(filter) },
+                            onLivingVaultFilterChange = { viewModel.setLivingVaultFilter(it) },
                             onLookupLivingTerm = { selectedText, surroundingSentence, slideNo, originLabel ->
                                 viewModel.lookupLivingTerm(
                                     selectedText = selectedText,
                                     surroundingSentence = surroundingSentence,
                                     courseId = selectedCourseId,
-                                    lectureId = currentLectureId,
+                                    lectureId = currentLectureId.takeIf { it > 0L },
                                     slideNumber = slideNo,
                                     originLabel = originLabel,
                                 )
@@ -237,6 +192,20 @@ class MainActivity : ComponentActivity() {
                             onToggleSavedLivingMastery = { entryId -> viewModel.toggleSavedLivingMastery(entryId) },
                             onDeleteSavedLivingEntry = { entryId -> viewModel.deleteSavedLivingEntry(entryId) },
                             onDismissLivingLookup = { viewModel.dismissLivingLookup() },
+                            isDarkTheme = isDarkTheme,
+                            onToggleDarkTheme = { darkThemeOverride = !isDarkTheme },
+                            selectedLanguageMode = selectedLanguageMode,
+                            onLanguageModeChange = { mode ->
+                                selectedLanguageMode = mode
+                                viewModel.setLanguageMode(mode)
+                            },
+                            errorMessage = errorMessage,
+                            onRetryLoad = {
+                                viewModel.loadAllData(
+                                    courseId = selectedCourseId.takeIf { it > 0L },
+                                    lectureId = currentLectureId.takeIf { it > 0L },
+                                )
+                            },
                         )
                     }
                 }
@@ -258,7 +227,7 @@ private fun StudyAiLoadingScreen() {
             modifier = Modifier.size(68.dp),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.MenuBook,
@@ -279,17 +248,17 @@ private fun StudyAiLoadingScreen() {
         Spacer(modifier = Modifier.height(6.dp))
 
         Text(
-            text = "Đang đồng bộ vở ghi chép, kho slide và từ điển học thuật...",
+            text = "Đang đồng bộ môn học, vở ghi chép và kho đề ôn tập...",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
 
-        Spacer(modifier = Modifier.height(22.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
         LinearProgressIndicator(
             modifier = Modifier
-                .width(190.dp)
+                .width(196.dp)
                 .height(4.dp)
                 .clip(RoundedCornerShape(4.dp)),
             color = MaterialTheme.colorScheme.primary,

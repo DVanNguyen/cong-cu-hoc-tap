@@ -59,7 +59,7 @@ class LivingLookupProcessTextActivity : ComponentActivity() {
             val savedEntries by viewModel.savedLivingEntries.collectAsState()
 
             LaunchedEffect(selectedText) {
-                viewModel.loadSavedLivingEntries(1L)
+                viewModel.loadSavedLivingEntries(0L)
                 viewModel.lookupLivingTerm(
                     selectedText = selectedText,
                     surroundingSentence = selectedText,

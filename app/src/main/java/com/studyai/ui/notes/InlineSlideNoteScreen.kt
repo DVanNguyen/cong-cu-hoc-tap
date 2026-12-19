@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,17 +30,22 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Flag
-import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Quiz
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.TipsAndUpdates
 import androidx.compose.material.icons.outlined.OutlinedFlag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
@@ -87,6 +94,13 @@ import com.studyai.ui.theme.StudyAiCodeTextStyle
 import com.studyai.ui.theme.StudyAiExtras
 import com.studyai.ui.theme.StudyAiPalette
 import com.studyai.ui.theme.StudyAiTimestampTextStyle
+import com.studyai.ui.theme.StudyAiTokens
+
+data class ChapterUiModel(
+    val id: Long,
+    val title: String,
+    val slideCount: Int,
+)
 
 enum class HighlightSourceType {
     PREVIOUS_LECTURE,
@@ -128,26 +142,20 @@ data class AnnotatedSlidePageUi(
 )
 
 private fun isCodeLikeBlock(kind: String, text: String): Boolean {
-    if (kind.equals("code", ignoreCase = true) || kind.equals("formula", ignoreCase = true)) {
-        return true
-    }
+    if (kind.equals("code", ignoreCase = true) || kind.equals("formula", ignoreCase = true)) return true
     val upper = text.uppercase().trimStart()
-    val sqlOrCodePrefixes = listOf(
+    val prefixes = listOf(
         "DECLARE ", "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ",
         "SET @", "PRINT ", "BEGIN", "END;", "IF (", "IF(", "WHILE ", "ELSE",
         "DEF ", "CLASS ", "IMPORT ", "RETURN ", "FOR ", "FROM ", "WHERE ",
     )
-    if (sqlOrCodePrefixes.any { upper.startsWith(it) || upper.contains("\n$it") }) {
-        return true
-    }
-    val syntaxScore = listOf(";", "{", "}", "()", "->", "@").count { text.contains(it) }
-    return syntaxScore >= 2
+    if (prefixes.any { upper.startsWith(it) || upper.contains("\n$it") }) return true
+    return listOf(";", "{", "}", "()", "->", "@").count { text.contains(it) } >= 2
 }
 
 private fun cleanSlideTitle(slideTitle: String, pageNumber: Int): String {
     val cleaned = slideTitle
-        .replace(Regex("^Slide\\s+$pageNumber\\s*[:\\-–]\\s*", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("^Trang\\s+$pageNumber\\s*[:\\-–]\\s*", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("^(Slide|Trang)\\s+$pageNumber\\s*[:\\-–]\\s*", RegexOption.IGNORE_CASE), "")
         .trim()
     return cleaned.ifBlank { "Trang $pageNumber" }
 }
@@ -166,13 +174,9 @@ private fun splitNoteHeadlineAndContent(raw: String): Pair<String, String> {
     return "" to trimmed
 }
 
-/**
- * Màn hình 1: Vở Ghi Chép Bám Slide (StudyAI) theo đúng đặc tả thiết kế screen1_compose_design_spec.md.
- */
 @Composable
 fun InlineSlideNoteDocumentScreen(
     pages: List<AnnotatedSlidePageUi>,
-    activeSpokenBlockId: String? = null,
     targetSlidePage: Int? = null,
     onClearTargetSlidePage: () -> Unit = {},
     scrollToTopNonce: Int = 0,
@@ -182,9 +186,13 @@ fun InlineSlideNoteDocumentScreen(
     onUpdateNote: (noteId: String, newText: String) -> Unit = { _, _ -> },
     onDeleteNote: (noteId: String) -> Unit = {},
     onLookupSelectedText: (selectedText: String, surroundingSentence: String, slideNumber: Int?) -> Unit = { _, _, _ -> },
-    @Suppress("UNUSED_PARAMETER") onExportMarkdown: (() -> Unit)? = null,
+    savedQuizzesCountForLecture: Int = 0,
+    isGeneratingQuiz: Boolean = false,
+    onGenerateQuizClick: (() -> Unit)? = null,
+    onOpenQuizBankClick: (() -> Unit)? = null,
+    onGoToCaptureClick: (() -> Unit)? = null,
 ) {
-    val isDark = StudyAiExtras.isDark
+    val semantics = StudyAiExtras.colors
     val hostView = LocalView.current
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
@@ -193,27 +201,40 @@ fun InlineSlideNoteDocumentScreen(
     var activePopupConceptSlide by remember { mutableStateOf<Int?>(null) }
     var editingNote by remember { mutableStateOf<InlineLecturerNote?>(null) }
     var editDraftText by remember { mutableStateOf("") }
+    var showConfusedOnly by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
-    val headerOffset = (if (isOfflineCache) 1 else 0) + 1
+    val confusedCount = remember(pages) {
+        pages.sumOf { p -> p.blocks.count { it.isMarkedConfused } }
+    }
     val totalNotes = remember(pages) {
-        pages.sumOf { page -> page.blocks.sumOf { it.inlineNotes.size } }
+        pages.sumOf { p -> p.blocks.sumOf { it.inlineNotes.size } }
+    }
+    val displayedPages = remember(pages, showConfusedOnly) {
+        if (!showConfusedOnly || confusedCount == 0) pages
+        else pages.filter { p -> p.blocks.any { it.isMarkedConfused } }
     }
 
-    val livingToolbar = remember(hostView, pages, headerOffset) {
+    LaunchedEffect(confusedCount) {
+        if (confusedCount == 0 && showConfusedOnly) showConfusedOnly = false
+    }
+
+    val headerOffset = (if (isOfflineCache) 1 else 0) + 1
+
+    val livingToolbar = remember(hostView, displayedPages, headerOffset) {
         LivingDictionaryTextToolbar(view = hostView) {
             @Suppress("DEPRECATION")
             val selected = clipboardManager.getText()?.text?.trim().orEmpty()
             if (selected.isNotEmpty()) {
-                val visiblePageIndices = listState.layoutInfo.visibleItemsInfo
+                val visibleIndices = listState.layoutInfo.visibleItemsInfo
                     .map { it.index - headerOffset }
-                    .filter { it in pages.indices }
-                val orderedPages = visiblePageIndices.map { pages[it] } +
-                    pages.filterIndexed { idx, _ -> idx !in visiblePageIndices }
+                    .filter { it in displayedPages.indices }
+                val ordered = visibleIndices.map { displayedPages[it] } +
+                    displayedPages.filterIndexed { idx, _ -> idx !in visibleIndices }
 
                 var matchedSlideNo: Int? = null
-                var matchedSentence: String = selected
-                for (p in orderedPages) {
+                var matchedSentence = selected
+                for (p in ordered) {
                     val blockHit = p.blocks.firstOrNull { b ->
                         b.originalSlideText.contains(selected, ignoreCase = true) ||
                             b.inlineNotes.any { n ->
@@ -225,17 +246,15 @@ fun InlineSlideNoteDocumentScreen(
                         matchedSlideNo = p.pageNumber
                         matchedSentence = when {
                             blockHit.originalSlideText.contains(selected, ignoreCase = true) -> blockHit.originalSlideText
-                            else -> blockHit.inlineNotes.firstOrNull {
-                                it.explanationText.contains(selected, ignoreCase = true)
-                            }?.explanationText ?: blockHit.inlineNotes.firstOrNull {
-                                it.evidenceQuote.contains(selected, ignoreCase = true)
-                            }?.evidenceQuote ?: selected
+                            else -> blockHit.inlineNotes.firstOrNull { it.explanationText.contains(selected, ignoreCase = true) }?.explanationText
+                                ?: blockHit.inlineNotes.firstOrNull { it.evidenceQuote.contains(selected, ignoreCase = true) }?.evidenceQuote
+                                ?: selected
                         }
                         break
                     }
                 }
-                if (matchedSlideNo == null && visiblePageIndices.isNotEmpty()) {
-                    matchedSlideNo = pages[visiblePageIndices.first()].pageNumber
+                if (matchedSlideNo == null && visibleIndices.isNotEmpty()) {
+                    matchedSlideNo = displayedPages[visibleIndices.first()].pageNumber
                 }
                 onLookupSelectedText(selected, matchedSentence, matchedSlideNo)
             }
@@ -243,30 +262,13 @@ fun InlineSlideNoteDocumentScreen(
     }
 
     LaunchedEffect(scrollToTopNonce) {
-        if (scrollToTopNonce > 0) {
-            listState.animateScrollToItem(0)
-        }
+        if (scrollToTopNonce > 0) listState.animateScrollToItem(0)
     }
 
-    // Tự động cuộn mượt khi đang Live theo activeSpokenBlockId
-    LaunchedEffect(activeSpokenBlockId, pages.size, headerOffset) {
-        if (!activeSpokenBlockId.isNullOrBlank()) {
-            val targetPageIdx = pages.indexOfFirst { page ->
-                page.blocks.any { it.blockId == activeSpokenBlockId || it.isCurrentlySpoken }
-            }
-            if (targetPageIdx >= 0) {
-                listState.animateScrollToItem(index = targetPageIdx + headerOffset)
-            }
-        }
-    }
-
-    // Tự động cuộn mượt khi điều hướng từ Lộ trình / Từ điển theo targetSlidePage
-    LaunchedEffect(targetSlidePage, pages.size, headerOffset) {
-        if (targetSlidePage != null && pages.isNotEmpty()) {
-            val idx = pages.indexOfFirst { it.pageNumber == targetSlidePage }
-            if (idx >= 0) {
-                listState.animateScrollToItem(index = idx + headerOffset)
-            }
+    LaunchedEffect(targetSlidePage, displayedPages.size, headerOffset) {
+        if (targetSlidePage != null && displayedPages.isNotEmpty()) {
+            val idx = displayedPages.indexOfFirst { it.pageNumber == targetSlidePage }
+            if (idx >= 0) listState.animateScrollToItem(index = idx + headerOffset)
             onClearTargetSlidePage()
         }
     }
@@ -278,66 +280,120 @@ fun InlineSlideNoteDocumentScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(MaterialTheme.colorScheme.background),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(
+                    horizontal = StudyAiTokens.ScreenHorizontalPadding,
+                    vertical = 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(StudyAiTokens.SectionGap),
             ) {
                 if (isOfflineCache) {
                     item(key = "offline_banner") {
+                        DisableSelection { OfflineCacheBanner() }
+                    }
+                }
+
+                // Thanh lọc nhanh + tổng số ghi chú AI
+                if (pages.isNotEmpty()) {
+                    item(key = "notes_filter_bar") {
                         DisableSelection {
-                            OfflineCacheBanner()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterPill(
+                                        text = "Tất cả (${pages.size})",
+                                        selected = !showConfusedOnly,
+                                        selectedBg = MaterialTheme.colorScheme.primary,
+                                        selectedFg = Color.White,
+                                        onClick = { showConfusedOnly = false },
+                                    )
+                                    if (confusedCount > 0) {
+                                        FilterPill(
+                                            text = "Chưa hiểu ($confusedCount)",
+                                            selected = showConfusedOnly,
+                                            selectedBg = StudyAiPalette.Rose,
+                                            selectedFg = Color.White,
+                                            onClick = { showConfusedOnly = !showConfusedOnly },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "$totalNotes ghi chú AI",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
 
-                // Hàng 3: Thanh chú giải siêu gọn, không bọc card
-                item(key = "legend_bar") {
-                    DisableSelection {
-                        CompactLegendAndNoteCountBar(totalNotes = totalNotes)
-                    }
-                }
-
-                if (pages.isEmpty()) {
+                if (displayedPages.isEmpty()) {
                     item(key = "empty_notes_card") {
                         DisableSelection {
                             Surface(
-                                shape = RoundedCornerShape(24.dp),
+                                shape = RoundedCornerShape(StudyAiTokens.CardRadius),
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Column(
-                                    modifier = Modifier.padding(24.dp),
+                                    modifier = Modifier.padding(28.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                        contentDescription = null,
-                                        tint = StudyAiPalette.PrimaryCobalt,
-                                        modifier = Modifier.size(30.dp),
-                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = semantics.primarySoft,
+                                        modifier = Modifier.size(52.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(26.dp),
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = "Chưa có trang slide hoặc ghi chú nào",
+                                        text = "Chưa có vở ghi chép nào",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         textAlign = TextAlign.Center,
                                     )
                                     Text(
-                                        text = "Chuyển sang tab Thu âm để ghi âm bám slide trực tiếp hoặc tải cặp file Slide PDF + Audio để StudyAI biên tập vở ghi chép.",
+                                        text = "Gửi file Word (.docx), PDF hoặc Slide PPTX ở tab Tự học để AI biên tập vở ghi chép 3 tầng dễ hiểu ngay lập tức.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         textAlign = TextAlign.Center,
                                     )
+                                    if (onGoToCaptureClick != null) {
+                                        Spacer(Modifier.height(4.dp))
+                                        Button(
+                                            onClick = onGoToCaptureClick,
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primary,
+                                                contentColor = Color.White,
+                                            ),
+                                            modifier = Modifier.heightIn(min = 46.dp),
+                                        ) {
+                                            Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Tạo vở tự học ngay", style = MaterialTheme.typography.labelLarge)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                items(pages, key = { it.pageNumber }) { page ->
+                items(displayedPages, key = { it.pageNumber }) { page ->
                     AnnotatedSlidePageCard(
                         page = page,
-                        isDark = isDark,
                         onClickConcept = { hl ->
                             activePopupConcept = hl
                             activePopupConceptSlide = page.pageNumber
@@ -351,6 +407,83 @@ fun InlineSlideNoteDocumentScreen(
                         onDeleteNote = onDeleteNote,
                     )
                 }
+
+                if (displayedPages.isNotEmpty() && onGenerateQuizClick != null) {
+                    item(key = "lecture_quiz_footer_card") {
+                        DisableSelection {
+                            Surface(
+                                shape = RoundedCornerShape(StudyAiTokens.CardRadius),
+                                color = semantics.tealSoft,
+                                border = BorderStroke(1.dp, StudyAiPalette.Teal.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(StudyAiTokens.CardPadding),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Quiz,
+                                            contentDescription = null,
+                                            tint = semantics.tealText,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                        Text(
+                                            text = "Kiểm tra & Lưu đề ôn tập",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = semantics.tealText,
+                                        )
+                                    }
+                                    Text(
+                                        text = "Tạo bộ trắc nghiệm 4 đáp án ưu tiên các đoạn Chưa hiểu và thuật ngữ Từ điển sống, lưu vào thư mục môn học để ôn thi.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Button(
+                                            onClick = onGenerateQuizClick,
+                                            enabled = !isGeneratingQuiz,
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = StudyAiPalette.Teal,
+                                                contentColor = Color.White,
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 46.dp),
+                                        ) {
+                                            Text(
+                                                text = if (isGeneratingQuiz) "Đang tạo đề..." else "Tạo đề ôn tập",
+                                                style = MaterialTheme.typography.labelLarge,
+                                            )
+                                        }
+                                        if (savedQuizzesCountForLecture > 0 && onOpenQuizBankClick != null) {
+                                            TextButton(
+                                                onClick = onOpenQuizBankClick,
+                                                modifier = Modifier.heightIn(min = 46.dp),
+                                            ) {
+                                                Text(
+                                                    text = "Đề đã lưu ($savedQuizzesCountForLecture)",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = semantics.tealText,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -360,7 +493,7 @@ fun InlineSlideNoteDocumentScreen(
             onDismissRequest = { editingNote = null },
             title = {
                 Text(
-                    text = "Chỉnh sửa ghi chú (${note.timestampLabel})",
+                    text = if (note.timestampSec > 0f) "Chỉnh sửa ghi chú (${note.timestampLabel})" else "Chỉnh sửa ghi chú",
                     style = MaterialTheme.typography.titleLarge,
                 )
             },
@@ -371,6 +504,7 @@ fun InlineSlideNoteDocumentScreen(
                     label = { Text("Nội dung ghi chú") },
                     minLines = 3,
                     maxLines = 8,
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 )
             },
@@ -378,23 +512,15 @@ fun InlineSlideNoteDocumentScreen(
                 Button(
                     onClick = {
                         val cleaned = editDraftText.trim()
-                        if (cleaned.isNotEmpty()) {
-                            onUpdateNote(note.id, cleaned)
-                        }
+                        if (cleaned.isNotEmpty()) onUpdateNote(note.id, cleaned)
                         editingNote = null
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = StudyAiPalette.PrimaryCobalt,
-                        contentColor = Color.White,
-                    ),
                 ) {
                     Text("Lưu thay đổi")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { editingNote = null }) {
-                    Text("Hủy")
-                }
+                TextButton(onClick = { editingNote = null }) { Text("Hủy") }
             },
         )
     }
@@ -412,39 +538,23 @@ fun InlineSlideNoteDocumentScreen(
             },
             title = {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = concept.term,
-                        style = MaterialTheme.typography.titleLarge,
-                        textAlign = TextAlign.Center,
-                    )
+                    Text(concept.term, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(6.dp))
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (isAcademic) {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
+                        color = if (isAcademic) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer,
                     ) {
                         Text(
                             text = concept.sourceLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (isAcademic) {
-                                MaterialTheme.colorScheme.onTertiaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            },
+                            color = if (isAcademic) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
                 }
             },
             text = {
-                Text(
-                    text = concept.explanation,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Text(concept.explanation, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
             },
             confirmButton = {
                 Button(
@@ -455,20 +565,40 @@ fun InlineSlideNoteDocumentScreen(
                         activePopupConcept = null
                         onLookupSelectedText(term, explanation, slideNo)
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = StudyAiPalette.PrimaryCobalt,
-                        contentColor = Color.White,
-                    ),
                 ) {
                     Text("Mở Từ điển sống")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { activePopupConcept = null }) {
-                    Text("Đã hiểu")
-                }
+                TextButton(onClick = { activePopupConcept = null }) { Text("Đã hiểu") }
             },
         )
+    }
+}
+
+@Composable
+private fun FilterPill(
+    text: String,
+    selected: Boolean,
+    selectedBg: Color,
+    selectedFg: Color,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(StudyAiTokens.PillRadius),
+        color = if (selected) selectedBg else MaterialTheme.colorScheme.surface,
+        border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = Modifier.heightIn(min = 34.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) selectedFg else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -481,18 +611,13 @@ private fun OfflineCacheBanner() {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                imageVector = Icons.Default.CloudOff,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                modifier = Modifier.size(16.dp),
-            )
+            Icon(Icons.Default.CloudOff, null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(16.dp))
             Text(
-                text = "Đang đọc bản lưu ngoại tuyến (chế độ không mạng)",
+                text = "Đang đọc bản lưu ngoại tuyến (không có kết nối mạng)",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
             )
@@ -500,61 +625,6 @@ private fun OfflineCacheBanner() {
     }
 }
 
-@Composable
-private fun CompactLegendAndNoteCountBar(
-    totalNotes: Int,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LegendDotItem(color = StudyAiPalette.Teal, label = "Bài trước")
-            LegendDotItem(color = StudyAiPalette.Amber, label = "Từ điển")
-            LegendDotItem(color = StudyAiPalette.Rose, label = "Chưa hiểu")
-        }
-
-        Text(
-            text = "$totalNotes ghi chú AI",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun LegendDotItem(
-    color: Color,
-    label: String,
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(color)
-        )
-        Text(
-            text = label,
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-/**
- * Thanh phát audio thu gọn gắn đáy màn hình (Media3 ExoPlayer).
- */
 @Composable
 fun CompactAudioPlayerBar(
     audioState: AudioPlayerUiState,
@@ -568,23 +638,18 @@ fun CompactAudioPlayerBar(
 
     val durationMs = audioState.durationMs.coerceAtLeast(1L)
     val currentMs = audioState.currentPositionMs.coerceIn(0L, durationMs)
-    val sliderFraction = if (audioState.durationMs > 0L) {
-        (currentMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val sliderFraction = if (audioState.durationMs > 0L) (currentMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 3.dp,
         shadowElevation = 4.dp,
-        border = BorderStroke(1.dp, StudyAiPalette.PrimaryCobalt.copy(alpha = 0.35f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 4.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-        ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             if (!audioState.errorMessage.isNullOrBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -599,13 +664,8 @@ fun CompactAudioPlayerBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Đóng trình phát",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
+                    IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.Close, "Đóng trình phát", modifier = Modifier.size(18.dp))
                     }
                 }
             } else {
@@ -616,15 +676,15 @@ fun CompactAudioPlayerBar(
                     Surface(
                         onClick = onTogglePlayPause,
                         shape = CircleShape,
-                        color = StudyAiPalette.PrimaryCobalt,
-                        modifier = Modifier.size(36.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = if (audioState.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (audioState.isPlaying) "Tạm dừng" else "Phát",
                                 tint = Color.White,
-                                modifier = Modifier.size(20.dp),
+                                modifier = Modifier.size(22.dp),
                             )
                         }
                     }
@@ -635,9 +695,7 @@ fun CompactAudioPlayerBar(
                         Slider(
                             value = sliderFraction,
                             onValueChange = { frac ->
-                                if (audioState.durationMs > 0L) {
-                                    onSeekToMs((frac * audioState.durationMs).toLong())
-                                }
+                                if (audioState.durationMs > 0L) onSeekToMs((frac * audioState.durationMs).toLong())
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -649,16 +707,8 @@ fun CompactAudioPlayerBar(
                                 .padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = formatMsLabel(audioState.currentPositionMs),
-                                style = StudyAiTimestampTextStyle,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = if (audioState.durationMs > 0L) formatMsLabel(audioState.durationMs) else "--:--",
-                                style = StudyAiTimestampTextStyle,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Text(formatMsLabel(audioState.currentPositionMs), style = StudyAiTimestampTextStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (audioState.durationMs > 0L) formatMsLabel(audioState.durationMs) else "--:--", style = StudyAiTimestampTextStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
 
@@ -669,29 +719,17 @@ fun CompactAudioPlayerBar(
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
                     ) {
-                        val speedLabel = if (audioState.playbackSpeed % 1f == 0f) {
-                            "${audioState.playbackSpeed.toInt()}.0x"
-                        } else {
-                            "${audioState.playbackSpeed}x"
-                        }
+                        val speedLabel = if (audioState.playbackSpeed % 1f == 0f) "${audioState.playbackSpeed.toInt()}.0x" else "${audioState.playbackSpeed}x"
                         Text(
                             text = speedLabel,
                             style = StudyAiTimestampTextStyle,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         )
                     }
 
-                    IconButton(
-                        onClick = onClose,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Đóng thanh phát",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
+                    IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+                        Icon(Icons.Default.Close, "Đóng thanh phát", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -701,62 +739,43 @@ fun CompactAudioPlayerBar(
 
 private fun formatMsLabel(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
-    val mins = totalSec / 60L
-    val secs = totalSec % 60L
-    return "%02d:%02d".format(mins, secs)
+    return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
 }
 
 @Composable
 private fun AnnotatedSlidePageCard(
     page: AnnotatedSlidePageUi,
-    isDark: Boolean,
     onClickConcept: (InlineConceptHighlight) -> Unit,
     onToggleConfusedBlock: (String) -> Unit,
     onPlayTimestamp: (Float) -> Unit,
     onStartEditNote: (InlineLecturerNote) -> Unit,
     onDeleteNote: (String) -> Unit,
 ) {
-    val hasActiveSpokenBlock = page.blocks.any { it.isCurrentlySpoken }
+    val semantics = StudyAiExtras.colors
     val displayTitle = remember(page.slideTitle, page.pageNumber) {
         cleanSlideTitle(page.slideTitle, page.pageNumber)
     }
-    val borderColor = if (hasActiveSpokenBlock) {
-        StudyAiPalette.PrimaryCobalt
-    } else {
-        MaterialTheme.colorScheme.outline
-    }
-    val primarySoft = if (isDark) StudyAiPalette.PrimarySoftDark else StudyAiPalette.PrimarySoftLight
-    val primaryText = if (isDark) StudyAiPalette.PrimaryTextDark else StudyAiPalette.PrimaryTextLight
 
     val visibleBlocks = remember(page.blocks, displayTitle, page.pageNumber) {
         page.blocks.filterIndexed { idx, block ->
-            if (idx == 0 &&
+            !(idx == 0 &&
                 page.blocks.size > 1 &&
                 block.kind.equals("heading", ignoreCase = true) &&
                 cleanSlideTitle(block.originalSlideText, page.pageNumber).equals(displayTitle, ignoreCase = true) &&
                 block.inlineNotes.isEmpty() &&
                 block.highlights.isEmpty() &&
-                !block.isMarkedConfused &&
-                !block.isCurrentlySpoken
-            ) {
-                false
-            } else {
-                true
-            }
+                !block.isMarkedConfused)
         }
     }
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(StudyAiTokens.CardRadius),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = if (hasActiveSpokenBlock) 1.5.dp else 1.dp,
-            color = borderColor,
-        ),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(StudyAiTokens.CardPadding),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -766,48 +785,51 @@ private fun AnnotatedSlidePageCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = primarySoft,
+                    color = semantics.primarySoft,
                 ) {
                     Text(
-                        text = "Slide %02d".format(page.pageNumber),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = primaryText,
+                        text = "TRANG %02d".format(page.pageNumber),
+                        style = StudyAiTimestampTextStyle,
+                        color = semantics.primaryText,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                     )
                 }
 
                 Text(
                     text = displayTitle,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
 
                 if (page.timeRangeLabel.isNotBlank()) {
-                    Text(
-                        text = page.timeRangeLabel,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Schedule,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = page.timeRangeLabel,
+                            style = StudyAiTimestampTextStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
-            HorizontalDivider(
-                thickness = 1.dp,
-                color = MaterialTheme.colorScheme.outline,
-            )
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
 
             visibleBlocks.forEach { block ->
                 SlideBlockRow(
                     block = block,
-                    isDark = isDark,
                     onClickConcept = onClickConcept,
                     onToggleConfused = { onToggleConfusedBlock(block.blockId) },
                     onPlayTimestamp = onPlayTimestamp,
@@ -822,84 +844,42 @@ private fun AnnotatedSlidePageCard(
 @Composable
 private fun SlideBlockRow(
     block: SlideDocumentBlockUi,
-    isDark: Boolean,
     onClickConcept: (InlineConceptHighlight) -> Unit,
     onToggleConfused: () -> Unit,
     onPlayTimestamp: (Float) -> Unit,
     onStartEditNote: (InlineLecturerNote) -> Unit,
     onDeleteNote: (String) -> Unit,
 ) {
+    val semantics = StudyAiExtras.colors
     val isCode = remember(block.kind, block.originalSlideText) {
         isCodeLikeBlock(block.kind, block.originalSlideText)
     }
 
-    val roseSoft = if (isDark) StudyAiPalette.RoseSoftDark else StudyAiPalette.RoseSoftLight
-    val roseText = if (isDark) StudyAiPalette.RoseTextDark else StudyAiPalette.RoseTextLight
-    val primarySoft = if (isDark) StudyAiPalette.PrimarySoftDark else StudyAiPalette.PrimarySoftLight
-    val prevBg = if (isDark) StudyAiPalette.TealSoftDark else StudyAiPalette.TealSoftLight
-    val prevFg = if (isDark) StudyAiPalette.TealTextDark else StudyAiPalette.TealTextLight
-    val acadBg = if (isDark) StudyAiPalette.AmberSoftDark else StudyAiPalette.AmberSoftLight
-    val acadFg = if (isDark) StudyAiPalette.AmberTextDark else StudyAiPalette.AmberTextLight
-
-    val blockWrapperBg = when {
-        block.isMarkedConfused -> roseSoft
-        block.isCurrentlySpoken -> primarySoft
-        else -> Color.Transparent
-    }
-    val blockWrapperBorder = when {
-        block.isMarkedConfused -> BorderStroke(1.dp, StudyAiPalette.Rose.copy(alpha = 0.35f))
-        block.isCurrentlySpoken -> BorderStroke(1.dp, StudyAiPalette.PrimaryCobalt.copy(alpha = 0.4f))
-        else -> null
-    }
-
     Column(modifier = Modifier.fillMaxWidth()) {
         Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = blockWrapperBg,
-            border = blockWrapperBorder,
+            shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+            color = if (block.isMarkedConfused) semantics.roseSoft else Color.Transparent,
+            border = if (block.isMarkedConfused) BorderStroke(1.dp, StudyAiPalette.Rose.copy(alpha = 0.4f)) else null,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier.padding(
-                    horizontal = if (blockWrapperBg == Color.Transparent) 0.dp else 10.dp,
-                    vertical = if (blockWrapperBg == Color.Transparent) 2.dp else 10.dp,
+                    horizontal = if (block.isMarkedConfused) 10.dp else 0.dp,
+                    vertical = if (block.isMarkedConfused) 10.dp else 2.dp,
                 ),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (block.isCurrentlySpoken) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            tint = StudyAiPalette.PrimaryCobalt,
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = "Giảng viên đang nói đoạn này",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isDark) StudyAiPalette.PrimaryTextDark else StudyAiPalette.PrimaryTextLight,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-
                 if (block.isMarkedConfused) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Flag,
-                            contentDescription = null,
-                            tint = StudyAiPalette.Rose,
-                            modifier = Modifier.size(13.dp),
-                        )
+                        Icon(Icons.Default.Flag, null, tint = StudyAiPalette.Rose, modifier = Modifier.size(14.dp))
                         Text(
                             text = "Đã ghim: Cần xem lại đoạn này",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = roseText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = semantics.roseText,
                         )
                     }
                 }
@@ -912,42 +892,47 @@ private fun SlideBlockRow(
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = StudyAiPalette.CodeBg,
+                            border = BorderStroke(1.dp, StudyAiPalette.CodeBorder),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(12.dp)
-                            ) {
-                                Text(
-                                    text = block.originalSlideText,
-                                    style = StudyAiCodeTextStyle,
-                                    color = StudyAiPalette.CodeInk,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.5.sp,
-                                )
+                            Column {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Icon(Icons.Default.Code, null, tint = StudyAiPalette.InkMutedDark, modifier = Modifier.size(13.dp))
+                                    Text(
+                                        text = "CÚ PHÁP / CÔNG THỨC",
+                                        style = StudyAiTimestampTextStyle,
+                                        color = StudyAiPalette.InkMutedDark,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                                ) {
+                                    Text(
+                                        text = block.originalSlideText,
+                                        style = StudyAiCodeTextStyle,
+                                        color = StudyAiPalette.CodeInk,
+                                    )
+                                }
                             }
                         }
                     } else {
-                        val annotatedText = remember(
-                            block.originalSlideText,
-                            block.kind,
-                            block.highlights,
-                            prevBg,
-                            prevFg,
-                            acadBg,
-                            acadFg,
-                        ) {
+                        val annotatedText = remember(block.originalSlideText, block.kind, block.highlights, semantics) {
                             buildAnnotatedString {
-                                val base = if (block.kind == "bullet") "• ${block.originalSlideText}" else block.originalSlideText
+                                val base = if (block.kind == "bullet") "•  ${block.originalSlideText}" else block.originalSlideText
                                 append(base)
                                 block.highlights.forEachIndexed { idx, hl ->
                                     val start = base.indexOf(hl.term, ignoreCase = true)
                                     if (start >= 0) {
                                         val end = start + hl.term.length
-                                        val bg = if (hl.sourceType == HighlightSourceType.ACADEMIC_INTERNET) acadBg else prevBg
-                                        val fg = if (hl.sourceType == HighlightSourceType.ACADEMIC_INTERNET) acadFg else prevFg
+                                        val bg = if (hl.sourceType == HighlightSourceType.ACADEMIC_INTERNET) semantics.amberSoft else semantics.tealSoft
+                                        val fg = if (hl.sourceType == HighlightSourceType.ACADEMIC_INTERNET) semantics.amberText else semantics.tealText
                                         addLink(
                                             clickable = LinkAnnotation.Clickable(
                                                 tag = "CONCEPT_$idx",
@@ -969,51 +954,38 @@ private fun SlideBlockRow(
                             }
                         }
 
-                        val textColor = when {
-                            block.isMarkedConfused -> roseText
-                            block.kind == "heading" -> MaterialTheme.colorScheme.onSurface
-                            else -> if (isDark) StudyAiPalette.InkSecondaryDark else StudyAiPalette.InkSecondaryLight
-                        }
-
-                        val baseTextStyle = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 13.5.sp,
-                            lineHeight = 21.sp,
-                            color = textColor,
-                            fontWeight = if (block.kind == "heading") FontWeight.SemiBold else FontWeight.Normal,
-                            fontStyle = if (block.kind == "formula") FontStyle.Italic else FontStyle.Normal,
-                        )
-
                         Text(
                             text = annotatedText,
-                            style = baseTextStyle,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = when {
+                                    block.isMarkedConfused -> semantics.roseText
+                                    block.kind == "heading" -> MaterialTheme.colorScheme.onSurface
+                                    else -> semantics.inkSecondary
+                                },
+                                fontWeight = if (block.kind == "heading") FontWeight.SemiBold else FontWeight.Normal,
+                                fontStyle = if (block.kind == "formula") FontStyle.Italic else FontStyle.Normal,
+                            ),
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(top = 2.dp),
+                                .padding(top = 6.dp),
                         )
                     }
 
-                    Surface(
+                    IconButton(
                         onClick = onToggleConfused,
-                        shape = CircleShape,
-                        color = if (block.isMarkedConfused) StudyAiPalette.Rose.copy(alpha = 0.14f) else Color.Transparent,
-                        modifier = Modifier
-                            .padding(start = 8.dp, top = 1.dp)
-                            .size(28.dp),
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (block.isMarkedConfused) Icons.Default.Flag else Icons.Outlined.OutlinedFlag,
-                                contentDescription = "Đánh dấu chưa hiểu đoạn này",
-                                tint = if (block.isMarkedConfused) StudyAiPalette.Rose else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
+                        Icon(
+                            imageVector = if (block.isMarkedConfused) Icons.Default.Flag else Icons.Outlined.OutlinedFlag,
+                            contentDescription = if (block.isMarkedConfused) "Bỏ ghim chưa hiểu" else "Đánh dấu chưa hiểu đoạn này",
+                            tint = if (block.isMarkedConfused) StudyAiPalette.Rose else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
             }
         }
 
-        // Các thẻ ghi chú Giảng viên 3 tầng có vạch màu dọc 3dp bên trái
         block.inlineNotes.forEach { note ->
             val (headline, content) = remember(note.id, note.explanationText) {
                 splitNoteHeadlineAndContent(note.explanationText)
@@ -1022,10 +994,10 @@ private fun SlideBlockRow(
                 category = note.category,
                 headline = headline,
                 content = content,
+                timestampSec = note.timestampSec,
                 timestampLabel = note.timestampLabel,
                 evidenceQuote = note.evidenceQuote,
                 isEdited = note.isEdited,
-                isDark = isDark,
                 onPlayClick = { onPlayTimestamp(note.timestampSec) },
                 onEditClick = { onStartEditNote(note) },
                 onDeleteClick = { onDeleteNote(note.id) },
@@ -1034,41 +1006,52 @@ private fun SlideBlockRow(
     }
 }
 
+private data class NoteStyleMeta(
+    val accent: Color,
+    val softBg: Color,
+    val labelFg: Color,
+    val title: String,
+    val icon: ImageVector,
+)
+
 @Composable
 fun LecturerNoteCallout(
-    category: String, // "core_explanation" | "worked_example" | "exam_tip"
+    category: String,
     headline: String,
     content: String,
+    timestampSec: Float,
     timestampLabel: String,
     isEdited: Boolean,
-    isDark: Boolean,
     onPlayClick: () -> Unit,
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
     evidenceQuote: String = "",
 ) {
-    val (accent, softBg, labelText, titleText) = when (category) {
-        "worked_example" -> Quadruple(
-            StudyAiPalette.Teal,
-            if (isDark) StudyAiPalette.TealSoftDark else StudyAiPalette.TealSoftLight,
-            if (isDark) StudyAiPalette.TealTextDark else StudyAiPalette.TealTextLight,
-            "Ví dụ thực tế"
+    val semantics = StudyAiExtras.colors
+    val meta = when (category) {
+        "worked_example" -> NoteStyleMeta(
+            accent = StudyAiPalette.Teal,
+            softBg = semantics.tealSoft,
+            labelFg = semantics.tealText,
+            title = "Ví dụ thực hành",
+            icon = Icons.Default.Code,
         )
-        "exam_tip" -> Quadruple(
-            StudyAiPalette.Amber,
-            if (isDark) StudyAiPalette.AmberSoftDark else StudyAiPalette.AmberSoftLight,
-            if (isDark) StudyAiPalette.AmberTextDark else StudyAiPalette.AmberTextLight,
-            "Lưu ý / Mẹo thi"
+        "exam_tip" -> NoteStyleMeta(
+            accent = StudyAiPalette.Amber,
+            softBg = semantics.amberSoft,
+            labelFg = semantics.amberText,
+            title = "Lưu ý & Mẹo thi",
+            icon = Icons.Default.TipsAndUpdates,
         )
-        else -> Quadruple(
-            StudyAiPalette.PrimaryCobalt,
-            if (isDark) StudyAiPalette.PrimarySoftDark else StudyAiPalette.PrimarySoftLight,
-            if (isDark) StudyAiPalette.PrimaryTextDark else StudyAiPalette.PrimaryTextLight,
-            "Giải thích trực quan"
+        else -> NoteStyleMeta(
+            accent = MaterialTheme.colorScheme.primary,
+            softBg = semantics.primarySoft,
+            labelFg = semantics.primaryText,
+            title = "Giải thích cốt lõi",
+            icon = Icons.Default.Lightbulb,
         )
     }
 
-    val playTint = if (isDark) StudyAiPalette.PrimaryTextDark else StudyAiPalette.PrimaryCobalt
     var menuExpanded by remember { mutableStateOf(false) }
     var quoteExpanded by remember { mutableStateOf(false) }
 
@@ -1076,71 +1059,75 @@ fun LecturerNoteCallout(
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 10.dp)
-            .clip(RoundedCornerShape(topEnd = 14.dp, bottomEnd = 14.dp))
-            .background(softBg)
-            .height(IntrinsicSize.Min)
+            .clip(RoundedCornerShape(topEnd = 14.dp, bottomEnd = 14.dp, topStart = 4.dp, bottomStart = 4.dp))
+            .background(meta.softBg)
+            .height(IntrinsicSize.Min),
     ) {
-        // Vạch màu dọc 3dp bên trái
         Box(
             modifier = Modifier
-                .width(3.dp)
+                .width(3.5.dp)
                 .fillMaxHeight()
-                .background(accent)
+                .background(meta.accent),
         )
 
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(start = 12.dp, end = 10.dp, top = 10.dp, bottom = 10.dp)
+                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = if (isEdited) "$titleText • Đã sửa" else titleText,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = labelText
-                )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Surface(
-                        onClick = onPlayClick,
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surface
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    Icon(meta.icon, null, tint = meta.labelFg, modifier = Modifier.size(14.dp))
+                    Text(
+                        text = if (isEdited) "${meta.title} • Đã sửa" else meta.title,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = meta.labelFg,
+                    )
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    // Chỉ hiển thị nút phát audio khi ghi chú thật sự có mốc giây > 0
+                    if (timestampSec > 0f) {
+                        Surface(
+                            onClick = onPlayClick,
+                            shape = RoundedCornerShape(StudyAiTokens.PillRadius),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "Nghe lại",
-                                tint = playTint,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(Modifier.width(2.dp))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Default.PlayArrow, "Nghe lại", tint = semantics.primaryText, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(2.dp))
+                                Text(timestampLabel, style = StudyAiTimestampTextStyle, color = semantics.primaryText)
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(StudyAiTokens.PillRadius),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f),
+                        ) {
                             Text(
-                                text = timestampLabel,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = playTint
+                                text = "Tự học AI",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = meta.labelFg,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             )
                         }
                     }
+
                     Box {
-                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(26.dp)) {
-                            Icon(
-                                imageVector = Icons.Default.MoreVert,
-                                contentDescription = "Tùy chọn",
-                                tint = labelText,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Default.MoreVert, "Tùy chọn ghi chú", tint = meta.labelFg, modifier = Modifier.size(17.dp))
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                             DropdownMenuItem(
@@ -1148,14 +1135,14 @@ fun LecturerNoteCallout(
                                 onClick = {
                                     menuExpanded = false
                                     onEditClick()
-                                }
+                                },
                             )
                             DropdownMenuItem(
                                 text = { Text("Xóa ghi chú", color = StudyAiPalette.Rose) },
                                 onClick = {
                                     menuExpanded = false
                                     onDeleteClick()
-                                }
+                                },
                             )
                         }
                     }
@@ -1168,20 +1155,19 @@ fun LecturerNoteCallout(
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(top = 4.dp)
+                    modifier = Modifier.padding(top = 4.dp, end = 6.dp),
                 )
             }
             Text(
                 text = content,
                 style = MaterialTheme.typography.bodySmall,
-                lineHeight = 19.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp)
+                color = semantics.inkSecondary,
+                modifier = Modifier.padding(top = 3.dp, end = 6.dp),
             )
 
             val cleanedQuote = evidenceQuote.trim()
-            if (cleanedQuote.isNotEmpty() && cleanedQuote != content && cleanedQuote != "$headline: $content") {
-                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+            if (cleanedQuote.isNotEmpty() && cleanedQuote != content && cleanedQuote != "$headline: $content" && timestampSec > 0f) {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp, end = 6.dp)) {
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
@@ -1194,19 +1180,19 @@ fun LecturerNoteCallout(
                             imageVector = if (quoteExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(15.dp),
                         )
                         Text(
                             text = if (quoteExpanded) "Ẩn trích dẫn lời giảng" else "Xem trích dẫn lời giảng",
-                            fontSize = 11.sp,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     AnimatedVisibility(visible = quoteExpanded) {
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
@@ -1216,7 +1202,7 @@ fun LecturerNoteCallout(
                                 style = MaterialTheme.typography.bodySmall,
                                 fontStyle = FontStyle.Italic,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(10.dp),
                             )
                         }
                     }
@@ -1225,5 +1211,3 @@ fun LecturerNoteCallout(
         }
     }
 }
-
-private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
