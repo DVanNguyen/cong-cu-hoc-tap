@@ -1,10 +1,24 @@
 import io
+import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 import fitz  # PyMuPDF
 from pptx import Presentation
+
+logger = logging.getLogger("slide_extractor")
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad\ufffd]")
+_NORMAL_TOKEN_EXEMPT_RE = re.compile(
+    r"^(?:https?://\S+|www\.\S+|[0-9]+(?:[.,:/\-][0-9]+)*%?\*?|[A-Za-z]+\d{1,3}|[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[A-Za-z]{2,})$"
+)
+_GARBLED_CMAP_CHAR_RE = re.compile(r"[0-9/<>;:@^_`~#$*)\]\[]")
+_BOILERPLATE_SKIP_RE = re.compile(
+    r"(?:source unknown\.?\s*all rights reserved|excluded from our creative commons|ocw\.mit\.edu/help/faq-fair-use|courtesy of .+ public domain)",
+    flags=re.IGNORECASE,
+)
 
 # Danh sách từ tiếng Việt không dấu/từ thông dụng để không nhận nhầm làm thuật ngữ tiếng Anh
 VI_STOPWORDS_ASCII = {
@@ -149,8 +163,166 @@ def extract_slide_terms_and_bilingual_pairs(raw_text: str) -> Dict[str, Any]:
     }
 
 
+def _strip_control_chars(s: str) -> str:
+    if not s:
+        return ""
+    return _CTRL_CHARS_RE.sub("", s)
+
+
+def _is_garbled_pdf_page_text(raw_page_text: str) -> bool:
+    """
+    Phát hiện trang PDF bị lỗi font nhúng / thiếu bảng ToUnicode CMap (như slide MIT OCW qua Acrobat):
+    - Chứa ký tự điều khiển thô (\x01, \x0f, \x10, \x1b, \ufffd) >= 2 ký tự, HOẶC
+    - Tỷ lệ token bị trộn ký tự chữ và dấu/số dị dạng (kiểu P,)M<::)/16;9C@17) >= 28%.
+    """
+    if not raw_page_text:
+        return False
+
+    ctrl_count = len(_CTRL_CHARS_RE.findall(raw_page_text))
+    if ctrl_count >= 2:
+        return True
+
+    tokens = [tok.strip(".,;:!?\"'()") for tok in raw_page_text.split()]
+    candidates = [tok for tok in tokens if len(tok) >= 4]
+    if len(candidates) < 4:
+        return False
+
+    garbled_count = 0
+    for tok in candidates:
+        if _NORMAL_TOKEN_EXEMPT_RE.match(tok):
+            continue
+        has_alpha = any("a" <= ch.lower() <= "z" for ch in tok)
+        if not has_alpha:
+            continue
+        if _GARBLED_CMAP_CHAR_RE.search(tok):
+            # Bỏ qua từ kỹ thuật hợp lệ kiểu Python/SQL/URL ngắn (VD: f(x), model_v2, CO2, ML/AI)
+            if re.match(r"^[A-Za-z]+/[A-Za-z]+$", tok):
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\)$", tok):
+                continue
+            if re.match(r"^[a-zA-Z]+_[a-zA-Z0-9_]+$", tok):
+                continue
+            if re.match(r"^[A-Za-z]+(?:-[A-Za-z]+)+$", tok):
+                continue
+            if re.match(r"^[A-Za-z0-9\-]+\.[A-Za-z]{2,4}$", tok):
+                continue
+            garbled_count += 1
+
+    return (garbled_count / float(len(candidates))) >= 0.28
+
+
+def _filter_garbled_lines_fallback(lines: List[str]) -> List[str]:
+    cleaned_out: List[str] = []
+    for ln in lines:
+        s = " ".join(_strip_control_chars(ln).split()).strip()
+        if not s or s.isdigit():
+            continue
+        if _is_garbled_pdf_page_text(s):
+            continue
+        # Loại bỏ dòng ngắn toàn ký tự mã hóa CMap (VD: "#5-)9/68-5@:F-193")
+        alpha = sum(1 for c in s if ("a" <= c.lower() <= "z") or c.isalpha())
+        weird = sum(1 for c in s if c in "<>;:@^_`~#$*)=+/")
+        if weird >= 3 and weird >= alpha * 0.3:
+            continue
+        cleaned_out.append(s)
+    return cleaned_out or ["[Trang chứa hình ảnh / font nhúng đặc biệt]"]
+
+
+def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -> List[str]:
+    from google.genai import types
+
+    prompt = (
+        "Extract all readable text lines from this lecture slide image in reading order "
+        "(top to bottom: main heading first, then bullets, diagram labels, and short captions). "
+        "Return plain text lines only, one line per bullet or label, with NO markdown fences, NO commentary, "
+        "and NO page number. Skip tiny placeholder copyright / fair-use boilerplate notices."
+    )
+    candidate_models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
+    last_err: Optional[Exception] = None
+    for m_name in candidate_models:
+        try:
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=[
+                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    prompt,
+                ],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+            raw_out = (resp.text or "").strip()
+            if not raw_out:
+                continue
+            lines: List[str] = []
+            for ln in raw_out.splitlines():
+                s = " ".join(_strip_control_chars(ln).split()).strip()
+                s = re.sub(r"^[\-\*•]+\s*", "", s).strip()
+                if not s or s.isdigit():
+                    continue
+                if _BOILERPLATE_SKIP_RE.search(s):
+                    continue
+                lines.append(s)
+            if lines:
+                return lines
+        except Exception as err:
+            last_err = err
+            logger.warning(f"Gemini Vision OCR failed on page {page_num} with {m_name}: {err}")
+
+    if last_err:
+        logger.warning(f"All Gemini Vision OCR models failed on page {page_num}: {last_err}")
+    return []
+
+
+def _ocr_garbled_pdf_pages_gemini(doc: Any, page_numbers_1based: List[int]) -> Dict[int, List[str]]:
+    if not page_numbers_1based:
+        return {}
+    try:
+        from app.core.config import settings
+        if settings.LLM_PROVIDER.lower() == "mock" or not settings.GEMINI_API_KEY:
+            return {}
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(
+            api_key=settings.GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=60000),
+        )
+    except Exception as init_err:
+        logger.warning(f"Gemini Vision OCR unavailable: {init_err}")
+        return {}
+
+    rendered: List[tuple[int, bytes]] = []
+    for pno in page_numbers_1based:
+        try:
+            pix = doc[pno - 1].get_pixmap(dpi=130)
+            rendered.append((pno, pix.tobytes("jpeg", jpg_quality=85)))
+        except Exception as ren_err:
+            logger.warning(f"Failed to render PDF page {pno} for OCR: {ren_err}")
+
+    if not rendered:
+        return {}
+
+    results: Dict[int, List[str]] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(rendered))) as pool:
+        futs = {
+            pool.submit(_ocr_single_pdf_page_gemini, client, jpg, pno): pno
+            for pno, jpg in rendered
+        }
+        for fut, pno in futs.items():
+            try:
+                ocr_lines = fut.result()
+                if ocr_lines:
+                    results[pno] = ocr_lines
+            except Exception as err:
+                logger.warning(f"Vision OCR worker error on page {pno}: {err}")
+    return results
+
+
 def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Slide") -> Dict[str, Any]:
-    clean_lines = [ln.strip() for ln in lines if ln and ln.strip()]
+    clean_lines = [
+        " ".join(_strip_control_chars(ln).split()).strip()
+        for ln in lines
+        if ln and _strip_control_chars(ln).strip()
+    ]
     title = clean_lines[0] if clean_lines else f"{default_prefix} {page_idx}"
     bullets = clean_lines[1:] if len(clean_lines) > 1 else clean_lines
     raw_text = "\n".join(clean_lines)
@@ -167,7 +339,7 @@ def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Sl
 
 
 def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Dict[str, Any]]:
-    """Đọc file PDF (từ đường dẫn hoặc bytes) và tách cấu trúc từng trang slide."""
+    """Đọc file PDF (từ đường dẫn hoặc bytes), tự động phát hiện & khôi phục trang lỗi CMap font bằng Gemini Vision OCR."""
     if isinstance(pdf_source, (bytes, bytearray)):
         doc = fitz.open(stream=bytes(pdf_source), filetype="pdf")
     elif isinstance(pdf_source, io.BytesIO):
@@ -175,17 +347,40 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
     else:
         doc = fitz.open(pdf_source)
 
-    slides = []
+    page_lines_raw: List[List[str]] = []
+    garbled_pages: List[int] = []
+
     for page_idx, page in enumerate(doc, start=1):
         blocks = sorted(page.get_text("blocks"), key=lambda b: (round(b[1], 1), round(b[0], 1)))
-        lines = []
+        lines: List[str] = []
+        raw_chunks: List[str] = []
         for b in blocks:
             if b[6] == 0:
+                raw_chunks.append(b[4])
                 for line in b[4].splitlines():
-                    cleaned = " ".join(line.split()).strip()
+                    cleaned = " ".join(_strip_control_chars(line).split()).strip()
                     if cleaned and not cleaned.isdigit():
                         lines.append(cleaned)
-        slides.append(_build_slide_dict(page_idx, lines, default_prefix="Slide"))
+        raw_page_text = "\n".join(raw_chunks)
+        page_lines_raw.append(lines)
+        if _is_garbled_pdf_page_text(raw_page_text):
+            garbled_pages.append(page_idx)
+
+    ocr_map: Dict[int, List[str]] = {}
+    if garbled_pages:
+        logger.info(f"Detected {len(garbled_pages)} PDF page(s) with broken font CMap/encoding: {garbled_pages}. Running Vision OCR...")
+        ocr_map = _ocr_garbled_pdf_pages_gemini(doc, garbled_pages)
+
+    slides: List[Dict[str, Any]] = []
+    for page_idx, raw_lines in enumerate(page_lines_raw, start=1):
+        if page_idx in garbled_pages:
+            if page_idx in ocr_map and ocr_map[page_idx]:
+                final_lines = ocr_map[page_idx]
+            else:
+                final_lines = _filter_garbled_lines_fallback(raw_lines)
+        else:
+            final_lines = raw_lines
+        slides.append(_build_slide_dict(page_idx, final_lines, default_prefix="Slide"))
 
     doc.close()
     return slides

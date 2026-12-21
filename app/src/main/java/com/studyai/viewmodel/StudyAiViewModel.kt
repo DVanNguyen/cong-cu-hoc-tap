@@ -2,10 +2,15 @@ package com.studyai.viewmodel
 
 import android.content.Context
 import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
 import android.widget.Toast
+import java.nio.ByteBuffer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
@@ -401,8 +406,10 @@ class StudyAiViewModel(
         }
         viewModelScope.launch {
             _isLoading.value = true
+            var tempSlideFile: File? = null
             try {
-                val part = uriToMultipartPart(context, uri, "slide_file")
+                val (part, tmp) = uriToMultipartPart(context, uri, "slide_file")
+                tempSlideFile = tmp
                 val res = apiService.uploadSlideToVault(courseId, part)
                 if (res.isSuccessful && res.body() != null) {
                     val b = res.body()!!
@@ -414,6 +421,7 @@ class StudyAiViewModel(
             } catch (e: Exception) {
                 _errorMessage.value = "Lỗi khi thêm tài liệu vào kho: ${e.message}"
             } finally {
+                tempSlideFile?.delete()
                 _isLoading.value = false
             }
         }
@@ -706,7 +714,7 @@ class StudyAiViewModel(
                     "parsing_slides" -> 20 to "Đang trích xuất nội dung tài liệu..."
                     "running_asr" -> 45 to "Đang nhận dạng giọng nói chuẩn xác..."
                     "aligning_slides" -> 70 to "Đang căn gióng nội dung theo trang..."
-                    "synthesizing_notes" -> 85 to "AI đang biên soạn vở học 3 tầng..."
+                    "synthesizing_notes" -> 85 to "Đang tạo ghi chú bài học..."
                     "saving_results" -> 95 to "Đang lưu trữ & cập nhật Mindmap..."
                     "completed" -> 100 to "Hoàn tất vở ghi chép (100%)!"
                     "failed" -> 0 to "Xử lý thất bại: ${st.errorMessage ?: "Lỗi không xác định"}"
@@ -752,9 +760,14 @@ class StudyAiViewModel(
             } else {
                 "Đang tải tài liệu để tạo vở tự học..."
             }
+            var tempSlideFile: File? = null
+            var tempAudioFile: File? = null
             try {
-                val slidePart = uriToMultipartPart(context, slideUri, "slide_file")
-                val audioPart = audioUri?.let { uriToMultipartPart(context, it, "audio_file") }
+                val (slidePart, tmpSlide) = uriToMultipartPart(context, slideUri, "slide_file")
+                tempSlideFile = tmpSlide
+                val audioPair = audioUri?.let { uriToMultipartPart(context, it, "audio_file") }
+                val audioPart = audioPair?.first
+                tempAudioFile = audioPair?.second
                 val lectureTitle = title ?: getFileName(context, slideUri).substringBeforeLast(".")
                 val titleBody = lectureTitle.toRequestBody("text/plain".toMediaTypeOrNull())
                 val langBody = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull())
@@ -782,12 +795,19 @@ class StudyAiViewModel(
                     pollLectureQueueUntilDone(lectureId, lectureTitle, onDone)
                 } else {
                     _uploadProgress.value = 0
-                    _errorMessage.value = "Tải tài liệu thất bại (${res.code()})."
+                    val detail = parseApiErrorMessage(res.errorBody()?.string())
+                    _errorMessage.value = if (detail.isNotBlank()) {
+                        "Tải tài liệu thất bại (${res.code()}): $detail"
+                    } else {
+                        "Tải tài liệu thất bại (${res.code()})."
+                    }
                 }
             } catch (e: Exception) {
                 _uploadProgress.value = 0
                 _errorMessage.value = "Lỗi tải tài liệu: ${e.message}"
             } finally {
+                tempSlideFile?.delete()
+                tempAudioFile?.delete()
                 _isProcessingQueue.value = false
             }
         }
@@ -1263,15 +1283,23 @@ class StudyAiViewModel(
         viewModelScope.launch {
             _isEvaluatingFeynman.value = true
             _errorMessage.value = null
+            var tempAudioFile: File? = null
+            var tempSlideFile: File? = null
             try {
-                val audioPart = uriToMultipartPart(context, audioUri, "audio_file")
+                val (audioPart, tmpAudio) = uriToMultipartPart(context, audioUri, "audio_file")
+                tempAudioFile = tmpAudio
+                val slidePair = slideUri?.let { uriToMultipartPart(context, it, "slide_file") }
+                tempSlideFile = slidePair?.second
                 val courseId = _selectedCourseId.value
+                val resolvedLectureId = lectureId ?: if (vaultSlideId == null && slideUri == null && _currentLectureId.value > 0L) {
+                    _currentLectureId.value
+                } else null
                 val res = apiService.evaluateFeynmanVoice(
                     audioFile = audioPart,
                     courseId = courseId.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
                     vaultSlideId = vaultSlideId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
-                    lectureId = lectureId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
-                    slideFile = slideUri?.let { uriToMultipartPart(context, it, "slide_file") },
+                    lectureId = resolvedLectureId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    slideFile = slidePair?.first,
                     language = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull()),
                 )
                 if (res.isSuccessful && res.body() != null) {
@@ -1280,13 +1308,15 @@ class StudyAiViewModel(
                         loadSlideVaultSuspend(courseId)
                     }
                 } else {
-                    val errText = runCatching { res.errorBody()?.string() }.getOrNull().orEmpty()
-                    _errorMessage.value = "Không thể chấm bài Feynman (${res.code()}): ${errText.take(120)}"
+                    val errText = parseApiErrorMessage(runCatching { res.errorBody()?.string() }.getOrNull())
+                    _errorMessage.value = "Không thể chấm bài Feynman (${res.code()}): ${errText.take(160)}"
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "evaluateFeynmanVoice error", e)
                 _errorMessage.value = "Lỗi chấm bài tự giảng lại: ${e.message}"
             } finally {
+                tempAudioFile?.delete()
+                tempSlideFile?.delete()
                 _isEvaluatingFeynman.value = false
             }
         }
@@ -1551,7 +1581,100 @@ class StudyAiViewModel(
         }
     }
 
-    private fun uriToMultipartPart(context: Context, uri: Uri, partName: String): MultipartBody.Part {
+    private fun parseApiErrorMessage(rawBody: String?): String {
+        val text = rawBody?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        return runCatching {
+            val obj = com.google.gson.JsonParser.parseString(text).asJsonObject
+            obj.get("error")?.asString?.takeIf { it.isNotBlank() }
+                ?: obj.get("message")?.asString?.takeIf { it.isNotBlank() }
+                ?: obj.get("detail")?.asString?.takeIf { it.isNotBlank() }
+                ?: text.take(160)
+        }.getOrElse {
+            if (text.startsWith("<")) "Lỗi máy chủ nội bộ" else text.take(160)
+        }
+    }
+
+    /**
+     * Với tệp video MP4/MOV/3GP dung lượng lớn (> 20 MB), tách riêng track âm thanh AAC (không mã hóa lại)
+     * sang tệp .m4a nhỏ gọn trước khi tải lên qua Wi-Fi/Ngrok. Trả về null để fallback upload nguyên bản nếu không phù hợp.
+     */
+    private fun extractAudioOnlyIfLargeVideo(context: Context, sourceFile: File, displayName: String): Pair<File, String>? {
+        val ext = displayName.substringAfterLast('.', "").lowercase()
+        if (ext !in setOf("mp4", "mov", "3gp")) return null
+        if (sourceFile.length() <= 20L * 1024L * 1024L) return null
+
+        val baseName = displayName.substringBeforeLast('.').ifBlank { "lecture_audio" }
+        val safeBase = baseName.replace(Regex("[^a-zA-Z0-9._\\-À-ỹ]"), "_")
+        val outFile = File(context.cacheDir, "demux_${System.currentTimeMillis()}_${safeBase}.m4a")
+        var extractor: MediaExtractor? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        return runCatching {
+            extractor = MediaExtractor().apply { setDataSource(sourceFile.absolutePath) }
+            val ex = extractor!!
+            var hasVideo = false
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+
+            for (i in 0 until ex.trackCount) {
+                val fmt = ex.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    hasVideo = true
+                } else if (audioTrackIndex == -1 && mime.startsWith("audio/mp4a")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                }
+            }
+
+            if (!hasVideo || audioTrackIndex == -1 || audioFormat == null) {
+                return@runCatching null
+            }
+
+            ex.selectTrack(audioTrackIndex)
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val mx = muxer!!
+            val outTrackIndex = mx.addTrack(audioFormat)
+            mx.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(256 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            while (true) {
+                buffer.clear()
+                val sampleSize = ex.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                var codecFlags = 0
+                if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+                }
+                bufferInfo.set(0, sampleSize, ex.sampleTime, codecFlags)
+                mx.writeSampleData(outTrackIndex, buffer, bufferInfo)
+                ex.advance()
+            }
+
+            mx.stop()
+            muxerStarted = false
+            if (outFile.length() > 1024L && outFile.length() < sourceFile.length()) {
+                Log.i(TAG, "Lossless MP4 audio demux: ${sourceFile.length() / 1048576}MB -> ${outFile.length() / 1048576}MB")
+                outFile to "${baseName}.m4a"
+            } else {
+                outFile.delete()
+                null
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "extractAudioOnlyIfLargeVideo fallback to original: ${err.message}")
+            outFile.delete()
+        }.also {
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { extractor?.release() }
+        }.getOrNull()
+    }
+
+    private fun uriToMultipartPart(context: Context, uri: Uri, partName: String): Pair<MultipartBody.Part, File?> {
         if (uri.scheme.equals("file", ignoreCase = true)) {
             val localPath = uri.path ?: throw IllegalArgumentException("Đường dẫn tệp ghi âm trống")
             val localFile = File(localPath)
@@ -1559,8 +1682,15 @@ class StudyAiViewModel(
             val fileName = localFile.name.ifBlank {
                 if (partName.contains("audio") || partName.contains("voice")) "recording.m4a" else "document.pdf"
             }
+            if (partName == "audio_file") {
+                val demuxed = extractAudioOnlyIfLargeVideo(context, localFile, fileName)
+                if (demuxed != null) {
+                    val (audioFile, audioName) = demuxed
+                    return MultipartBody.Part.createFormData(partName, audioName, audioFile.asRequestBody("audio/mp4".toMediaTypeOrNull())) to audioFile
+                }
+            }
             val mimeType = inferMimeTypeFromFileName(fileName, null)
-            return MultipartBody.Part.createFormData(partName, fileName, localFile.asRequestBody(mimeType.toMediaTypeOrNull()))
+            return MultipartBody.Part.createFormData(partName, fileName, localFile.asRequestBody(mimeType.toMediaTypeOrNull())) to null
         }
         val contentResolver = context.contentResolver
         val fileName = getFileName(context, uri)
@@ -1569,8 +1699,16 @@ class StudyAiViewModel(
             ?: throw IllegalArgumentException("Không thể mở đường dẫn tệp")
         val safeTempName = fileName.replace(Regex("[^a-zA-Z0-9._\\-À-ỹ]"), "_")
         val tempFile = File(context.cacheDir, "upload_${System.currentTimeMillis()}_$safeTempName")
-        tempFile.outputStream().use { out -> inputStream.copyTo(out) }
-        return MultipartBody.Part.createFormData(partName, fileName, tempFile.asRequestBody(mimeType.toMediaTypeOrNull()))
+        tempFile.outputStream().use { out -> inputStream.use { inp -> inp.copyTo(out) } }
+        if (partName == "audio_file") {
+            val demuxed = extractAudioOnlyIfLargeVideo(context, tempFile, fileName)
+            if (demuxed != null) {
+                val (audioFile, audioName) = demuxed
+                tempFile.delete()
+                return MultipartBody.Part.createFormData(partName, audioName, audioFile.asRequestBody("audio/mp4".toMediaTypeOrNull())) to audioFile
+            }
+        }
+        return MultipartBody.Part.createFormData(partName, fileName, tempFile.asRequestBody(mimeType.toMediaTypeOrNull())) to tempFile
     }
 
     private fun getFileName(context: Context, uri: Uri): String {

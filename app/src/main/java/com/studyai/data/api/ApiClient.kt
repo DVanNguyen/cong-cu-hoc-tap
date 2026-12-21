@@ -169,14 +169,15 @@ object ApiClient {
 
             val request = original.newBuilder()
                 .url(rewrittenUrl)
+                .addHeader("Accept", "application/json")
                 .addHeader("ngrok-skip-browser-warning", "true")
                 .addHeader("User-Agent", "StudyAiAndroid/1.0")
                 .build()
             chain.proceed(request)
         }
         .connectTimeout(60, TimeUnit.SECONDS)
-        .readTimeout(600, TimeUnit.SECONDS)
-        .writeTimeout(600, TimeUnit.SECONDS)
+        .readTimeout(900, TimeUnit.SECONDS)
+        .writeTimeout(900, TimeUnit.SECONDS)
         .build()
 
     val apiService: StudyAiApiService by lazy {

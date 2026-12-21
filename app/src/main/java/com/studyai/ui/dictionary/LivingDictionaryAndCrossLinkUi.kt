@@ -24,7 +24,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -114,119 +113,89 @@ fun LivingDictionaryScreen(
         verticalArrangement = Arrangement.spacedBy(StudyAiTokens.SectionGap),
     ) {
         item(key = "living_quick_lookup_card") {
-            Surface(
-                shape = RoundedCornerShape(StudyAiTokens.CardRadius),
-                color = surfaceColor,
-                border = BorderStroke(1.dp, borderColor),
+            Column(
                 modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Column(
-                    modifier = Modifier.padding(StudyAiTokens.CardPadding),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Text(
-                            text = "Tra cứu ngữ cảnh bài giảng",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
+                    OutlinedTextField(
+                        value = queryDraft,
+                        onValueChange = { queryDraft = it },
+                        placeholder = {
+                            Text(
+                                text = "Tra thuật ngữ, lệnh, công thức...",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        },
+                        trailingIcon = if (queryDraft.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { queryDraft = "" }, modifier = Modifier.size(36.dp)) {
+                                    Icon(Icons.Default.Close, "Xóa từ khóa", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        } else null,
+                        shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = surfaceColor,
+                            unfocusedContainerColor = surfaceColor,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = borderColor,
+                        ),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Button(
+                        onClick = {
+                            val term = queryDraft.trim()
+                            if (term.isNotEmpty()) onQuickLookup(term)
+                        },
+                        enabled = queryDraft.trim().isNotEmpty(),
+                        shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                     ) {
-                        OutlinedTextField(
-                            value = queryDraft,
-                            onValueChange = { queryDraft = it },
-                            placeholder = {
+                        Text("Tra", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+
+                if (quickSuggestions.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(quickSuggestions, key = { it }) { term ->
+                            Surface(
+                                onClick = { onQuickLookup(term) },
+                                shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                                color = surfaceSubtle,
+                            ) {
                                 Text(
-                                    text = "Nhập thuật ngữ, lệnh, công thức...",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = term,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Default.Search, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
-                            },
-                            trailingIcon = if (queryDraft.isNotEmpty()) {
-                                {
-                                    IconButton(onClick = { queryDraft = "" }, modifier = Modifier.size(36.dp)) {
-                                        Icon(Icons.Default.Close, "Xóa từ khóa", modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            } else null,
-                            shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = surfaceSubtle.copy(alpha = 0.45f),
-                                unfocusedContainerColor = surfaceSubtle.copy(alpha = 0.45f),
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = borderColor,
-                            ),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-
-                        Button(
-                            onClick = {
-                                val term = queryDraft.trim()
-                                if (term.isNotEmpty()) onQuickLookup(term)
-                            },
-                            enabled = queryDraft.trim().isNotEmpty(),
-                            shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = Color.White,
-                            ),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 15.dp),
-                            modifier = Modifier.heightIn(min = 50.dp),
-                        ) {
-                            Text("Tra ngay", style = MaterialTheme.typography.labelLarge)
-                        }
-                    }
-
-                    if (quickSuggestions.isNotEmpty()) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(quickSuggestions, key = { it }) { term ->
-                                Surface(
-                                    onClick = { onQuickLookup(term) },
-                                    shape = RoundedCornerShape(StudyAiTokens.PillRadius),
-                                    color = semantics.primarySoft,
-                                ) {
-                                    Text(
-                                        text = term,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = semantics.primaryText,
-                                        maxLines = 1,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    )
-                                }
                             }
                         }
                     }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
-                        Text(
-                            text = "Mẹo: Bôi đen bất kỳ cụm từ nào ở tab Ghi chú hoặc PDF ngoài app rồi chọn Từ điển sống.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                 }
+
+                Text(
+                    text = "Có thể bôi đen từ khóa trong Ghi chú hoặc PDF rồi chọn Từ điển sống.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -259,14 +228,14 @@ fun LivingDictionaryScreen(
                         val isSelected = activeFilter == filter
                         Surface(
                             onClick = { onFilterChange(filter) },
-                            shape = RoundedCornerShape(StudyAiTokens.PillRadius),
+                            shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
                             color = if (isSelected) MaterialTheme.colorScheme.primary else surfaceColor,
                             border = if (isSelected) null else BorderStroke(1.dp, borderColor),
                         ) {
                             Text(
                                 text = label,
                                 style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                             )
@@ -278,35 +247,39 @@ fun LivingDictionaryScreen(
 
         if (filteredEntries.isEmpty()) {
             item(key = "living_vault_empty") {
-                Surface(
-                    shape = RoundedCornerShape(StudyAiTokens.CardRadius),
-                    color = surfaceColor,
-                    border = BorderStroke(1.dp, borderColor),
-                    modifier = Modifier.fillMaxWidth(),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 48.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Icon(Icons.Default.AutoStories, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp))
-                        Text(
-                            text = if (savedEntries.isEmpty()) "Kho Từ điển môn $courseTitle đang trống" else "Không có mục nào khớp bộ lọc",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            textAlign = TextAlign.Center,
-                        )
-                        Text(
-                            text = if (savedEntries.isEmpty()) {
-                                "Bôi đen từ khóa khó trong tab Ghi chú hoặc nhập vào ô tra cứu phía trên để lưu lại ôn thi."
-                            } else {
-                                "Chọn \"Tất cả\" hoặc xóa từ khóa tìm kiếm để xem toàn bộ mục đã lưu."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                    Icon(
+                        Icons.Default.AutoStories,
+                        null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.size(28.dp),
+                    )
+                    Text(
+                        text = when {
+                            savedEntries.isNotEmpty() -> "Không có mục nào khớp bộ lọc"
+                            courseTitle.isNotBlank() -> "Chưa có thuật ngữ trong $courseTitle"
+                            else -> "Chưa có thuật ngữ nào"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = if (savedEntries.isEmpty()) {
+                            "Tra từ ở ô phía trên hoặc bôi đen từ khóa trong bài học để lưu lại."
+                        } else {
+                            "Chọn \"Tất cả\" hoặc xóa từ khóa tìm kiếm."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
         } else {

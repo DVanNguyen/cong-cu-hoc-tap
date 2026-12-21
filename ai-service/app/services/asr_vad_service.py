@@ -144,7 +144,7 @@ class SlideAwareASREngine:
                     from google.genai import types
                     self._gemini_client = genai.Client(
                         api_key=settings.GEMINI_API_KEY,
-                        http_options=types.HttpOptions(timeout=35000),
+                        http_options=types.HttpOptions(timeout=60000),
                     )
         return self._gemini_client
 
@@ -277,10 +277,10 @@ class SlideAwareASREngine:
     def _group_vad_windows(
         speech_ts: List[Dict[str, int]],
         sample_rate: int = 16000,
-        max_window_sec: float = 85.0,
-        max_segments_per_window: int = 16,
+        max_window_sec: float = 110.0,
+        max_segments_per_window: int = 28,
     ) -> List[List[Dict[str, int]]]:
-        """Gom các đoạn VAD liên tiếp thành các cửa sổ âm thanh <= 85s để gọi song song nhanh và chính xác."""
+        """Gom các đoạn VAD liên tiếp thành các cửa sổ âm thanh <= 110s để gọi song song nhanh và chính xác."""
         windows: List[List[Dict[str, int]]] = []
         curr: List[Dict[str, int]] = []
         for seg in speech_ts:
@@ -451,7 +451,7 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
                 )
             )
         else:
-            max_workers = min(3, len(windows))
+            max_workers = min(4, len(windows))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [
                     pool.submit(

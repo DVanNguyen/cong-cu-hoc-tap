@@ -30,7 +30,6 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Code
@@ -332,58 +331,43 @@ fun InlineSlideNoteDocumentScreen(
                 if (displayedPages.isEmpty()) {
                     item(key = "empty_notes_card") {
                         DisableSelection {
-                            Surface(
-                                shape = RoundedCornerShape(StudyAiTokens.CardRadius),
-                                color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier.fillMaxWidth(),
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 56.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(28.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = semantics.primarySoft,
-                                        modifier = Modifier.size(52.dp),
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(32.dp),
+                                )
+                                Text(
+                                    text = "Chưa có ghi chú",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    text = "Mở mục Tự học để tải tài liệu Word, PDF hoặc slide bài giảng.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                                if (onGoToCaptureClick != null) {
+                                    Spacer(Modifier.height(6.dp))
+                                    Button(
+                                        onClick = onGoToCaptureClick,
+                                        shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = Color.White,
+                                        ),
+                                        modifier = Modifier.heightIn(min = 44.dp),
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(26.dp),
-                                            )
-                                        }
-                                    }
-                                    Text(
-                                        text = "Chưa có vở ghi chép nào",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    Text(
-                                        text = "Gửi file Word (.docx), PDF hoặc Slide PPTX ở tab Tự học để AI biên tập vở ghi chép 3 tầng dễ hiểu ngay lập tức.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
-                                    )
-                                    if (onGoToCaptureClick != null) {
-                                        Spacer(Modifier.height(4.dp))
-                                        Button(
-                                            onClick = onGoToCaptureClick,
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = MaterialTheme.colorScheme.primary,
-                                                contentColor = Color.White,
-                                            ),
-                                            modifier = Modifier.heightIn(min = 46.dp),
-                                        ) {
-                                            Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text("Tạo vở tự học ngay", style = MaterialTheme.typography.labelLarge)
-                                        }
+                                        Text("Thêm tài liệu", style = MaterialTheme.typography.labelLarge)
                                     }
                                 }
                             }

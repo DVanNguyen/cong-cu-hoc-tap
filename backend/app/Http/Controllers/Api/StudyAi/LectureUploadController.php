@@ -32,6 +32,9 @@ class LectureUploadController extends Controller
      */
     public function upload(Request $request, int $courseId)
     {
+        @set_time_limit(600);
+        @ini_set('memory_limit', '1024M');
+
         $course = DB::table('courses')->where('id', $courseId)->first();
         if (!$course) {
             return response()->json(['error' => 'Course not found'], 404);
@@ -40,8 +43,8 @@ class LectureUploadController extends Controller
         $validated = $request->validate([
             'title' => 'required|string|max:200',
             'language' => 'nullable|in:auto,vi,en',
-            'slide_file' => 'required|file|max:51200',
-            'audio_file' => 'nullable|file|max:122880',
+            'slide_file' => 'required|file|max:102400',
+            'audio_file' => 'nullable|file|max:524288',
             'slide_clicks_json' => 'nullable|string',
             'confused_timestamps_json' => 'nullable|string',
         ]);

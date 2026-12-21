@@ -35,7 +35,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
@@ -147,6 +146,8 @@ private fun fileExtensionBadge(fileName: String?): String {
 @Composable
 fun SlideVaultAndCaptureScreen(
     courseName: String = "",
+    currentLectureId: Long = 0L,
+    currentLectureTitle: String = "",
     slideVault: List<VaultSlideFileUi>,
     isProcessingQueue: Boolean = false,
     uploadProgress: Int = 0,
@@ -274,26 +275,26 @@ fun SlideVaultAndCaptureScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
     ) {
-        // Segmented Control 2 chế độ chuẩn 48dp
+        // Segmented Control 2 chế độ tinh gọn
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = StudyAiTokens.ScreenHorizontalPadding, vertical = 10.dp),
         ) {
             Row(
-                modifier = Modifier.padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 StudioSegmentButton(
-                    text = "Tạo vở tự học",
+                    text = "Tạo ghi chú",
                     selected = mode == StudyStudioMode.CREATE_NOTES,
                     onClick = { mode = StudyStudioMode.CREATE_NOTES },
                     modifier = Modifier.weight(1f),
                 )
                 StudioSegmentButton(
-                    text = "Tự giảng Feynman",
+                    text = "Luyện nói Feynman",
                     selected = mode == StudyStudioMode.FEYNMAN_CHECK,
                     onClick = { mode = StudyStudioMode.FEYNMAN_CHECK },
                     modifier = Modifier.weight(1f),
@@ -325,48 +326,48 @@ fun SlideVaultAndCaptureScreen(
                         modifier = Modifier.padding(StudyAiTokens.CardPadding),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                text = "Tạo vở ghi chép 3 tầng",
+                                text = "Tạo ghi chú bài học",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
                                 text = if (courseName.isNotBlank()) {
-                                    "Lưu vào môn $courseName • Không cần audio nếu chỉ muốn tự học tài liệu."
+                                    "Lưu vào $courseName. Ghi âm là tùy chọn."
                                 } else {
-                                    "Nạp tài liệu để AI diễn giải, cho ví dụ và rút mẹo thi tự động."
+                                    "Tải tài liệu học tập, có thể kèm file ghi âm nếu muốn."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
 
-                        // Dropzone tài liệu
+                        // Tài liệu (bắt buộc)
                         FileSlotCard(
                             badgeText = if (docName != null) fileExtensionBadge(docName) else "DOCS",
                             icon = Icons.Default.UploadFile,
                             iconBg = semantics.primarySoft,
                             iconTint = semantics.primaryText,
-                            title = "1. Chọn tài liệu (.docx, .pdf, .pptx, .txt)",
-                            fileName = docName ?: "Chạm để chọn file bài học hoặc đề bài",
+                            title = "Tài liệu",
+                            fileName = docName ?: "Word, PDF, PPTX hoặc TXT",
                             hasFile = docName != null,
-                            actionLabel = if (docName != null) "Đổi tệp" else "Chọn",
+                            actionLabel = if (docName != null) "Đổi" else "Chọn",
                             actionColor = semantics.primaryText,
                             onClick = { docPicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES) },
                         )
 
-                        // Dropzone Audio tùy chọn
+                        // Audio (tùy chọn)
                         FileSlotCard(
                             badgeText = if (audioName != null) "AUDIO" else "TÙY CHỌN",
                             icon = Icons.Default.AudioFile,
-                            iconBg = semantics.tealSoft,
-                            iconTint = semantics.tealText,
-                            title = "2. Ghi âm buổi học (Không bắt buộc)",
-                            fileName = audioName ?: "Bỏ trống để tự học nhanh từ tài liệu",
+                            iconBg = MaterialTheme.colorScheme.surfaceVariant,
+                            iconTint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            title = "Ghi âm buổi học",
+                            fileName = audioName ?: "Để trống nếu chỉ học từ tài liệu",
                             hasFile = audioName != null,
                             actionLabel = if (audioName != null) "Đổi" else "Chọn",
-                            actionColor = semantics.tealText,
+                            actionColor = semantics.primaryText,
                             onClick = {
                                 if (!isMicRecording) audioPicker.launch(arrayOf("audio/*", "video/mp4"))
                             },
@@ -534,27 +535,6 @@ fun SlideVaultAndCaptureScreen(
                             }
                         }
 
-                        if (audioUri == null && !isMicRecording) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = semantics.tealSoft,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(Icons.Default.AutoAwesome, null, tint = semantics.tealText, modifier = Modifier.size(16.dp))
-                                    Text(
-                                        text = "Không kèm audio: AI tự phân tích tài liệu thành vở học 3 tầng chỉ trong vài giây.",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = semantics.tealText,
-                                    )
-                                }
-                            }
-                        }
-
                         Button(
                             onClick = {
                                 docUri?.let { s -> onCreateStudyNotes(s, audioUri, pinnedConfusedTs) }
@@ -562,7 +542,7 @@ fun SlideVaultAndCaptureScreen(
                             enabled = readyToSubmit,
                             shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (audioUri == null) StudyAiPalette.Teal else MaterialTheme.colorScheme.primary,
+                                containerColor = MaterialTheme.colorScheme.primary,
                                 contentColor = Color.White,
                             ),
                             modifier = Modifier
@@ -572,12 +552,10 @@ fun SlideVaultAndCaptureScreen(
                             if (isProcessingQueue) {
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Đang biên tập vở ghi chép...", style = MaterialTheme.typography.labelLarge)
+                                Text("Đang xử lý...", style = MaterialTheme.typography.labelLarge)
                             } else {
-                                Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (audioUri == null) "Tạo vở tự học ngay" else "Phân tích Tài liệu & Ghi âm",
+                                    text = if (audioUri == null) "Tạo ghi chú" else "Xử lý tài liệu & ghi âm",
                                     style = MaterialTheme.typography.labelLarge,
                                 )
                             }
@@ -596,9 +574,11 @@ fun SlideVaultAndCaptureScreen(
             } else {
                 // Chế độ 2: Feynman Voice Check (Tự giảng lại & Vấn đáp bằng giọng nói)
                 val activeVaultId = selectedVaultSlideId?.toLongOrNull()
-                val hasDocument = feynmanLocalSlideUri != null || activeVaultId != null
+                val hasCurrentLectureFallback = feynmanLocalSlideUri == null && activeVaultId == null && currentLectureId > 0L
+                val hasDocument = feynmanLocalSlideUri != null || activeVaultId != null || hasCurrentLectureFallback
                 val resolvedDocLabel = resolveDisplayFileName(context, feynmanLocalSlideUri)
                     ?: slideVault.find { it.id == selectedVaultSlideId }?.fileName
+                    ?: currentLectureTitle.takeIf { hasCurrentLectureFallback && it.isNotBlank() }
                     ?: "Chọn tài liệu hoặc bài hiện tại"
                 val resolvedAudioLabel = resolveDisplayFileName(context, feynmanAudioUri) ?: feynmanAudioFile?.name
                 val canEvaluate = hasDocument && feynmanAudioUri != null && !isFeynmanRecording && !isEvaluatingFeynman
@@ -681,6 +661,19 @@ fun SlideVaultAndCaptureScreen(
                                     }
                                 }
                             }
+                        } else if (hasCurrentLectureFallback) {
+                            FileSlotCard(
+                                badgeText = "BÀI HIỆN TẠI",
+                                icon = Icons.Default.Description,
+                                iconBg = semantics.primarySoft,
+                                iconTint = semantics.primaryText,
+                                title = "Đối chiếu bài học đang mở",
+                                fileName = currentLectureTitle.ifBlank { "Bài học #$currentLectureId" },
+                                hasFile = true,
+                                actionLabel = "Đổi tệp",
+                                actionColor = semantics.primaryText,
+                                onClick = { feynmanSlidePicker.launch(SUPPORTED_DOCUMENT_MIME_TYPES) },
+                            )
                         } else {
                             FileSlotCard(
                                 badgeText = "DOCS",
@@ -723,7 +716,7 @@ fun SlideVaultAndCaptureScreen(
                             val (pBg, pFg, pTxt) = when {
                                 isFeynmanRecording -> Triple(semantics.roseSoft, semantics.roseText, "Đang thu âm")
                                 feynmanAudioUri != null -> Triple(semantics.tealSoft, semantics.tealText, "Sẵn sàng chấm")
-                                else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "20–60 giây")
+                                else -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.onSurfaceVariant, "Tối đa 15 phút")
                             }
                             Surface(shape = RoundedCornerShape(StudyAiTokens.PillRadius), color = pBg) {
                                 Text(pTxt, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = pFg, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
@@ -836,11 +829,9 @@ fun SlideVaultAndCaptureScreen(
                             if (isEvaluatingFeynman) {
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
                                 Spacer(Modifier.width(8.dp))
-                                Text("AI đang nghe & chấm hiểu bài...", style = MaterialTheme.typography.labelLarge)
+                                Text("Đang chấm bài...", style = MaterialTheme.typography.labelLarge)
                             } else {
-                                Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Chấm hiểu bài & Vấn đáp AI", style = MaterialTheme.typography.labelLarge)
+                                Text("Chấm phần trình bày", style = MaterialTheme.typography.labelLarge)
                             }
                         }
                     }
@@ -869,17 +860,16 @@ private fun StudioSegmentButton(
     val semantics = StudyAiExtras.colors
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(7.dp),
         color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
-        shadowElevation = if (selected) 1.dp else 0.dp,
-        modifier = modifier.height(42.dp),
+        modifier = modifier.height(38.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) semantics.primaryText else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

@@ -20,77 +20,82 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Token kích thước và nhịp khoảng cách 4/8dp theo chuẩn UI/UX Pro Max (Minimalism & Swiss Editorial).
+ * Token kích thước và nhịp khoảng cách 4/8dp theo hướng sổ tay học thuật tinh gọn.
  */
 object StudyAiTokens {
     val ScreenHorizontalPadding = 16.dp
-    val SectionGap = 14.dp
-    val CardPadding = 16.dp
-    val CardRadius = 20.dp
-    val InnerRadius = 14.dp
+    val SectionGap = 16.dp
+    val CardPadding = 14.dp
+    val CardRadius = 12.dp
+    val InnerRadius = 8.dp
     val PillRadius = 999.dp
     val MinTouchTarget = 48.dp
-    val HeaderIconSize = 40.dp
-    val PrimaryButtonHeight = 50.dp
+    val HeaderIconSize = 36.dp
+    val PrimaryButtonHeight = 48.dp
 }
 
 /**
- * Hệ màu WCAG AA (>= 4.5:1 trên cả Light & Dark Mode).
+ * Hệ màu giấy ấm & mực than (WCAG AA >= 4.5:1 trên cả Light & Dark Mode).
+ * Điểm nhấn chính: Xanh rừng thông trầm (#1E5C4E) — tránh tông xanh dương AI mặc định.
  */
 object StudyAiPalette {
-    // Light Mode (Soft Editorial Paper)
-    val CanvasLight = Color(0xFFF6F8FB)
+    // Light Mode (Warm Paper & Charcoal Ink)
+    val CanvasLight = Color(0xFFF7F6F3)
     val SurfaceLight = Color(0xFFFFFFFF)
-    val SurfaceSubtleLight = Color(0xFFEEF2F7)
-    val InkLight = Color(0xFF0F172A)
-    val InkSecondaryLight = Color(0xFF334155)
-    val InkMutedLight = Color(0xFF475569)       // Contrast >= 7.1:1 on white
-    val BorderLight = Color(0xFFDCE3EE)
+    val SurfaceSubtleLight = Color(0xFFEFECE6)
+    val InkLight = Color(0xFF1A1918)
+    val InkSecondaryLight = Color(0xFF3F3D39)
+    val InkMutedLight = Color(0xFF6B6760)       // Contrast >= 5.5:1 on white
+    val BorderLight = Color(0xFFE5E1D9)
 
-    // Dark Mode (High-legibility Slate with visible borders)
-    val CanvasDark = Color(0xFF0B1120)
-    val SurfaceDark = Color(0xFF121A2B)
-    val SurfaceSubtleDark = Color(0xFF1A253B)
-    val InkDark = Color(0xFFF8FAFC)
-    val InkSecondaryDark = Color(0xFFCBD5E1)
-    val InkMutedDark = Color(0xFF94A3B8)        // Contrast >= 5.3:1 on #121A2B
-    val BorderDark = Color(0xFF27344F)
+    // Dark Mode (Warm Charcoal & Off-white Ink)
+    val CanvasDark = Color(0xFF141413)
+    val SurfaceDark = Color(0xFF1E1E1C)
+    val SurfaceSubtleDark = Color(0xFF272623)
+    val InkDark = Color(0xFFF0EFEA)
+    val InkSecondaryDark = Color(0xFFD1CFC9)
+    val InkMutedDark = Color(0xFFA09C94)        // Contrast >= 6.0:1 on #1E1E1C
+    val BorderDark = Color(0xFF33312C)
 
-    // Semantic Accents
-    val PrimaryCobalt = Color(0xFF2563EB)
-    val PrimaryDark = Color(0xFF3B82F6)
-    val PrimarySoftLight = Color(0xFFEFF6FF)
-    val PrimarySoftDark = Color(0x731E3A8A)     // #1E3A8A @ 45%
-    val PrimaryTextLight = Color(0xFF1D4ED8)
-    val PrimaryTextDark = Color(0xFF93C5FD)
+    // Primary Accent (Deep Pine / Forest Ink)
+    val PrimaryCobalt = Color(0xFF1E5C4E)
+    val PrimaryDark = Color(0xFF52B29A)
+    val PrimarySoftLight = Color(0xFFEBF3F0)
+    val PrimarySoftDark = Color(0x6622473E)
+    val PrimaryTextLight = Color(0xFF174A3E)
+    val PrimaryTextDark = Color(0xFF7FCBB7)
 
-    val Teal = Color(0xFF0D9488)
-    val TealSoftLight = Color(0xFFECFDF5)
-    val TealSoftDark = Color(0x80134E4A)        // #134E4A @ 50%
-    val TealTextLight = Color(0xFF0F766E)
-    val TealTextDark = Color(0xFF5EEAD4)
+    // Secondary Accent (Muted Slate-Teal, harmonized with Forest)
+    val Teal = Color(0xFF246A5B)
+    val TealSoftLight = Color(0xFFEDF4F2)
+    val TealSoftDark = Color(0x661E473E)
+    val TealTextLight = Color(0xFF1B5246)
+    val TealTextDark = Color(0xFF79C6B4)
 
-    val Amber = Color(0xFFD97706)
-    val AmberSoftLight = Color(0xFFFFFBEB)
-    val AmberSoftDark = Color(0x7378350F)       // #78350F @ 45%
-    val AmberTextLight = Color(0xFFB45309)
-    val AmberTextDark = Color(0xFFFCD34D)
+    // Warm Ochre / Amber (Need Review / Warnings)
+    val Amber = Color(0xFFB45309)
+    val AmberSoftLight = Color(0xFFFAF2E6)
+    val AmberSoftDark = Color(0x66613A11)
+    val AmberTextLight = Color(0xFF92400E)
+    val AmberTextDark = Color(0xFFF0B865)
 
-    val Violet = Color(0xFF7C3AED)
-    val VioletSoftLight = Color(0xFFF5F3FF)
-    val VioletSoftDark = Color(0x664C1D95)
-    val VioletTextLight = Color(0xFF6D28D9)
-    val VioletTextDark = Color(0xFFC4B5FD)
+    // Muted Plum (Secondary semantic tag)
+    val Violet = Color(0xFF5B4F7A)
+    val VioletSoftLight = Color(0xFFF2F0F7)
+    val VioletSoftDark = Color(0x663A324F)
+    val VioletTextLight = Color(0xFF473D61)
+    val VioletTextDark = Color(0xFFC4BBE0)
 
-    val Rose = Color(0xFFE11D48)
-    val RoseSoftLight = Color(0xFFFFF1F2)
-    val RoseSoftDark = Color(0x73881337)        // #881337 @ 45%
-    val RoseTextLight = Color(0xFFBE123C)
-    val RoseTextDark = Color(0xFFFDA4AF)
+    // Muted Brick Crimson (Error / Recording)
+    val Rose = Color(0xFFB42318)
+    val RoseSoftLight = Color(0xFFFAEFEE)
+    val RoseSoftDark = Color(0x6668201B)
+    val RoseTextLight = Color(0xFF912018)
+    val RoseTextDark = Color(0xFFF2A199)
 
-    val CodeBg = Color(0xFF0F172A)
-    val CodeBorder = Color(0xFF27344F)
-    val CodeInk = Color(0xFFE2E8F0)
+    val CodeBg = Color(0xFF1B1A18)
+    val CodeBorder = Color(0xFF33312C)
+    val CodeInk = Color(0xFFECEAE4)
 }
 
 val StudyAiLightColorScheme = lightColorScheme(
@@ -284,10 +289,10 @@ val StudyAiTypography = Typography(
 )
 
 val StudyAiShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(24.dp),
+    small = RoundedCornerShape(6.dp),
+    medium = RoundedCornerShape(8.dp),
+    large = RoundedCornerShape(12.dp),
+    extraLarge = RoundedCornerShape(16.dp),
 )
 
 @Composable

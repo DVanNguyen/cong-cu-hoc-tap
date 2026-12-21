@@ -42,13 +42,15 @@ class StudyAiUnifiedController extends Controller
 
     public function uploadSlideToVault(Request $request, int $courseId)
     {
+        @set_time_limit(300);
+
         $course = DB::table('courses')->where('id', $courseId)->first();
         if (!$course) {
             return response()->json(['error' => 'Course not found'], 404);
         }
 
         $request->validate([
-            'slide_file' => 'required|file',
+            'slide_file' => 'required|file|max:102400',
         ]);
 
         $file = $request->file('slide_file');
@@ -61,8 +63,8 @@ class StudyAiUnifiedController extends Controller
         $parsedBlocks = [];
 
         try {
-            $response = Http::timeout(60)
-                ->attach('slide_file', file_get_contents($file->getRealPath()), $origName)
+            $response = Http::timeout(180)
+                ->attach('slide_file', fopen($file->getRealPath(), 'r'), $origName)
                 ->post("{$aiUrl}/ai/parse-slide-blocks");
 
             if ($response->successful()) {
@@ -266,6 +268,7 @@ class StudyAiUnifiedController extends Controller
         $resolvedPath = null;
         $candidates = [
             $rawPath,
+            storage_path('app/private/' . ltrim($rawPath, '/\\')),
             storage_path('app/public/' . ltrim($rawPath, '/\\')),
             storage_path('app/' . ltrim($rawPath, '/\\')),
         ];
@@ -287,6 +290,10 @@ class StudyAiUnifiedController extends Controller
             'wav' => 'audio/wav',
             'ogg' => 'audio/ogg',
             'aac' => 'audio/aac',
+            'webm' => 'audio/webm',
+            '3gp' => 'audio/3gpp',
+            'flac' => 'audio/flac',
+            'amr' => 'audio/amr',
             default => 'application/octet-stream',
         };
 
@@ -1293,12 +1300,16 @@ class StudyAiUnifiedController extends Controller
      */
     public function evaluateFeynmanVoice(Request $request)
     {
+        @set_time_limit(600);
+        @ini_set('max_execution_time', '600');
+        @ini_set('memory_limit', '1024M');
+
         $validated = $request->validate([
-            'audio_file' => 'required|file|max:122880',
+            'audio_file' => 'required|file|max:524288',
             'course_id' => 'nullable|integer',
             'vault_slide_id' => 'nullable|integer',
             'lecture_id' => 'nullable|integer',
-            'slide_file' => 'nullable|file|max:51200',
+            'slide_file' => 'nullable|file|max:102400',
             'language' => 'nullable|string|max:12',
         ]);
 
@@ -1335,8 +1346,8 @@ class StudyAiUnifiedController extends Controller
             $parsedBlocks = [];
             $pageCount = 1;
             try {
-                $parseResp = Http::timeout(60)
-                    ->attach('slide_file', file_get_contents($slideFile->getRealPath()), $origName)
+                $parseResp = Http::timeout(180)
+                    ->attach('slide_file', fopen($slideFile->getRealPath(), 'r'), $origName)
                     ->post("{$aiBaseRoot}/ai/parse-slide-blocks");
                 if ($parseResp->successful()) {
                     $pData = $parseResp->json();
@@ -1426,7 +1437,7 @@ class StudyAiUnifiedController extends Controller
         }
 
         try {
-            $resp = Http::timeout(180)
+            $resp = Http::timeout(480)
                 ->attach('audio_file', fopen($audioFile->getRealPath(), 'r'), $origAudioName)
                 ->post("{$aiApiPrefix}/pipeline/feynman-voice-check", [
                     'document_text' => $documentText,
@@ -1556,6 +1567,8 @@ class StudyAiUnifiedController extends Controller
 
     public function generateLectureQuiz(Request $request, int $lectureId)
     {
+        @set_time_limit(300);
+
         if (!Schema::hasTable('course_quizzes') || !Schema::hasTable('course_quiz_questions')) {
             return response()->json(['error' => 'Bảng course_quizzes chưa được tạo. Hãy chạy php artisan migrate.'], 500);
         }

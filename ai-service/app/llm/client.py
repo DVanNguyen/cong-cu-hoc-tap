@@ -60,7 +60,7 @@ class GeminiLLMClient(BaseLLMClient):
         from google.genai import types
         self.client = genai.Client(
             api_key=settings.GEMINI_API_KEY,
-            http_options=types.HttpOptions(timeout=20000),
+            http_options=types.HttpOptions(timeout=60000),
         )
         raw_model = (settings.LLM_MODEL_NAME or "gemini-3.5-flash-lite").strip()
         # Tự động nâng cấp các model ID cũ không còn khả dụng để không tốn vòng lặp lỗi 404

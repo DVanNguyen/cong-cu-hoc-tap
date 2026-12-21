@@ -26,7 +26,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
@@ -97,9 +96,9 @@ fun GenerateQuizOptionsDialog(
         onDismissRequest = { if (!isGenerating) onDismiss() },
         icon = {
             Icon(
-                imageVector = Icons.Default.AutoAwesome,
+                imageVector = Icons.Default.Quiz,
                 contentDescription = null,
-                tint = StudyAiPalette.PrimaryCobalt,
+                tint = MaterialTheme.colorScheme.primary,
             )
         },
         title = {

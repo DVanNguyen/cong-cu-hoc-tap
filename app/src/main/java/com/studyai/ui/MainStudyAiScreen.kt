@@ -232,7 +232,8 @@ fun MainStudyAiScreen(
     var scrollToTopNonce by remember { mutableIntStateOf(0) }
 
     val activeCourse = courseList.find { it.id == selectedCourseId } ?: courseList.firstOrNull()
-    val activeCourseName = activeCourse?.name ?: "Chưa có môn học"
+    val hasCourse = activeCourse != null
+    val activeCourseName = activeCourse?.name ?: "Chọn môn học"
     val cleanLectureTitle = remember(currentLectureTitle, activeCourseName) {
         currentLectureTitle
             .replace(Regex("^Bài\\s*#?\\d+\\s*[•:\\-–]\\s*", RegexOption.IGNORE_CASE), "")
@@ -290,14 +291,20 @@ fun MainStudyAiScreen(
                 StudyAiTopHeader(
                     courseName = activeCourseName,
                     subtitleText = when (selectedTab) {
-                        StudyAiTab.NOTES -> if (activeCourse?.code.isNullOrBlank()) {
-                            "${chapters.size} bài học • ${courseQuizzes.size} đề ôn"
+                        StudyAiTab.NOTES -> if (!hasCourse) {
+                            "Chưa tạo môn học"
+                        } else if (activeCourse?.code.isNullOrBlank()) {
+                            "${chapters.size} bài · ${courseQuizzes.size} đề ôn"
                         } else {
-                            "${activeCourse?.code} • ${chapters.size} bài học"
+                            "${activeCourse?.code} · ${chapters.size} bài"
                         }
-                        StudyAiTab.CAPTURE -> "Tự học tài liệu & Vấn đáp Feynman"
-                        StudyAiTab.ROADMAP -> "${mindmapState.branches.size} nhánh • $totalMindmapConcepts ý • ${courseQuizzes.size} đề ôn"
-                        StudyAiTab.DICTIONARY -> "Từ điển sống • ${savedLivingEntries.size} mục đã lưu"
+                        StudyAiTab.CAPTURE -> "Tài liệu & luyện nói Feynman"
+                        StudyAiTab.ROADMAP -> if (!hasCourse) {
+                            "Sơ đồ & đề ôn tập"
+                        } else {
+                            "${mindmapState.branches.size} nhánh · $totalMindmapConcepts ý · ${courseQuizzes.size} đề"
+                        }
+                        StudyAiTab.DICTIONARY -> "${savedLivingEntries.size} thuật ngữ đã lưu"
                     },
                     activeTab = selectedTab,
                     isDarkTheme = isDarkTheme,
@@ -319,8 +326,8 @@ fun MainStudyAiScreen(
                     onOpenServerSettings = { showServerConfigDialog = true },
                 )
 
-                // Hàng 2 (Tab Ghi chú): Thanh chọn nhanh bài học (1 chạm) + nút Tạo đề ôn tập + Tìm kiếm
-                if (selectedTab == StudyAiTab.NOTES) {
+                // Hàng 2 (Tab Ghi chú): Thanh chọn nhanh bài học (chỉ hiện khi đã có môn/bài học)
+                if (selectedTab == StudyAiTab.NOTES && (hasCourse || chapters.isNotEmpty())) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
                         modifier = Modifier.fillMaxWidth(),
@@ -332,7 +339,7 @@ fun MainStudyAiScreen(
                                     onValueChange = { notesSearchQuery = it },
                                     placeholder = {
                                         Text(
-                                            text = "Tìm trang, từ khóa, ghi chú AI...",
+                                            text = "Tìm trang, từ khóa, ghi chú...",
                                             style = MaterialTheme.typography.bodySmall,
                                         )
                                     },
@@ -374,18 +381,17 @@ fun MainStudyAiScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                // 1-tap Lecture Switcher Pill
+                                // 1-tap Lecture Switcher
                                 Surface(
                                     onClick = {
                                         if (chapters.isNotEmpty()) showLecturePickerSheet = true
                                         else selectedTab = StudyAiTab.CAPTURE
                                     },
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .heightIn(min = 42.dp),
+                                        .heightIn(min = 40.dp),
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -395,8 +401,8 @@ fun MainStudyAiScreen(
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Outlined.Article,
                                             contentDescription = null,
-                                            tint = semantics.primaryText,
-                                            modifier = Modifier.size(17.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
                                         )
                                         Text(
                                             text = cleanLectureTitle,
@@ -418,10 +424,9 @@ fun MainStudyAiScreen(
                                 if (inlinePages.isNotEmpty() && onGenerateLectureQuiz != null) {
                                     Surface(
                                         onClick = { showGenerateQuizDialog = true },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = semantics.tealSoft,
-                                        border = BorderStroke(1.dp, StudyAiPalette.Teal.copy(alpha = 0.5f)),
-                                        modifier = Modifier.heightIn(min = 42.dp),
+                                        shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.heightIn(min = 40.dp),
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -431,14 +436,14 @@ fun MainStudyAiScreen(
                                             Icon(
                                                 imageVector = Icons.Default.Quiz,
                                                 contentDescription = null,
-                                                tint = semantics.tealText,
-                                                modifier = Modifier.size(16.dp),
+                                                tint = Color.White,
+                                                modifier = Modifier.size(15.dp),
                                             )
                                             Text(
                                                 text = if (isGeneratingQuiz) "Đang tạo..." else "Tạo đề ôn",
                                                 style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                color = semantics.tealText,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color.White,
                                                 maxLines = 1,
                                             )
                                         }
@@ -452,6 +457,8 @@ fun MainStudyAiScreen(
                             )
                         }
                     }
+                } else if (selectedTab == StudyAiTab.NOTES) {
+                    HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
                 }
             }
         },
@@ -488,41 +495,36 @@ fun MainStudyAiScreen(
 
             if (courseList.isEmpty() && !isOfflineCache) {
                 Surface(
-                    shape = RoundedCornerShape(StudyAiTokens.InnerRadius + 2.dp),
-                    color = semantics.primarySoft,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = StudyAiTokens.ScreenHorizontalPadding, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = StudyAiTokens.ScreenHorizontalPadding, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Text(
                                 text = "Chưa có môn học nào",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = semantics.primaryText,
-                            )
-                            Text(
-                                text = "Tạo môn học để lưu tài liệu, vở ghi chép và đề trắc nghiệm.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
                             )
+                            TextButton(
+                                onClick = { showCourseManagerSheet = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = "+ Tạo môn",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = semantics.primaryText,
+                                )
+                            }
                         }
-                        Spacer(Modifier.width(10.dp))
-                        Button(
-                            onClick = { showCourseManagerSheet = true },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = Color.White,
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text("Tạo môn", style = MaterialTheme.typography.labelMedium)
-                        }
+                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
                     }
                 }
             }
@@ -576,7 +578,9 @@ fun MainStudyAiScreen(
 
                         StudyAiTab.CAPTURE -> {
                             SlideVaultAndCaptureScreen(
-                                courseName = activeCourseName,
+                                courseName = if (hasCourse) activeCourseName else "",
+                                currentLectureId = currentLectureId,
+                                currentLectureTitle = cleanLectureTitle,
                                 slideVault = slideVault,
                                 isProcessingQueue = isProcessingQueue,
                                 uploadProgress = uploadProgress,
@@ -626,7 +630,7 @@ fun MainStudyAiScreen(
 
                         StudyAiTab.DICTIONARY -> {
                             LivingDictionaryScreen(
-                                courseTitle = activeCourseName,
+                                courseTitle = if (hasCourse) activeCourseName else "",
                                 savedEntries = savedLivingEntries,
                                 quickSuggestions = quickLookupSuggestions,
                                 activeFilter = livingVaultFilter,
@@ -996,59 +1000,41 @@ private fun StudyAiTopHeader(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                // Brand Emblem + Course Selector (stable across tabs)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                // Course Selector (calm, typographic — no puffy brand box)
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = StudyAiTokens.MinTouchTarget)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable { onOpenCourseManager() }
-                        .padding(end = 8.dp),
+                        .padding(horizontal = 2.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.Center,
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(11.dp),
-                        color = semantics.primarySoft,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)),
-                        modifier = Modifier.size(38.dp),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
-                                contentDescription = "StudyAI",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(10.dp))
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = courseName,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            Icon(
-                                imageVector = Icons.Default.KeyboardArrowDown,
-                                contentDescription = "Chọn hoặc quản lý môn học",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = subtitleText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = courseName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Chọn hoặc quản lý môn học",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
                         )
                     }
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
                 // Contextual right action controls (40dp circular tonal buttons)
@@ -1078,9 +1064,8 @@ private fun StudyAiTopHeader(
                             Box {
                                 Surface(
                                     onClick = { langMenuExpanded = true },
-                                    shape = RoundedCornerShape(StudyAiTokens.PillRadius),
-                                    color = semantics.primarySoft,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                                     modifier = Modifier.height(StudyAiTokens.HeaderIconSize),
                                 ) {
                                     Row(
@@ -1091,14 +1076,14 @@ private fun StudyAiTopHeader(
                                         Icon(
                                             imageVector = Icons.Default.Translate,
                                             contentDescription = "Ngôn ngữ nhận dạng",
-                                            tint = semantics.primaryText,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.size(15.dp),
                                         )
                                         Text(
                                             text = selectedLanguageMode.shortLabel,
                                             style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = semantics.primaryText,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurface,
                                         )
                                     }
                                 }
@@ -1178,12 +1163,8 @@ private fun HeaderIconButton(
     val semantics = StudyAiExtras.colors
     Surface(
         onClick = onClick,
-        shape = CircleShape,
-        color = if (active) semantics.primarySoft else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-        border = BorderStroke(
-            1.dp,
-            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-        ),
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) semantics.primarySoft else Color.Transparent,
         modifier = Modifier.size(StudyAiTokens.HeaderIconSize),
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -1191,7 +1172,7 @@ private fun HeaderIconButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = if (active) semantics.primaryText else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -1205,7 +1186,6 @@ private fun EditorialBottomNavBar(
     val semantics = StudyAiExtras.colors
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
     ) {
         Column(
             modifier = Modifier
@@ -1216,56 +1196,52 @@ private fun EditorialBottomNavBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StudyAiTab.values().forEach { tab ->
                     val isSelected = selectedTab == tab
-                    val capsuleColor by animateColorAsState(
-                        targetValue = if (isSelected) semantics.primarySoft else Color.Transparent,
-                        animationSpec = tween(160),
-                        label = "nav_capsule",
+                    val indicatorColor by animateColorAsState(
+                        targetValue = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                        animationSpec = tween(150),
+                        label = "nav_indicator",
                     )
                     val contentColor by animateColorAsState(
                         targetValue = if (isSelected) semantics.primaryText else MaterialTheme.colorScheme.onSurfaceVariant,
-                        animationSpec = tween(160),
+                        animationSpec = tween(150),
                         label = "nav_content",
                     )
 
                     Column(
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = 54.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onSelectTab(tab) }
-                            .padding(vertical = 4.dp),
+                            .heightIn(min = 56.dp)
+                            .clickable { onSelectTab(tab) },
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(56.dp)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(StudyAiTokens.PillRadius))
-                                .background(capsuleColor),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
-                                contentDescription = tab.title,
-                                tint = contentColor,
-                                modifier = Modifier.size(21.dp),
-                            )
-                        }
+                                .width(28.dp)
+                                .height(2.dp)
+                                .background(indicatorColor),
+                        )
+                        Spacer(modifier = Modifier.height(7.dp))
+                        Icon(
+                            imageVector = if (isSelected) tab.selectedIcon else tab.unselectedIcon,
+                            contentDescription = tab.title,
+                            tint = contentColor,
+                            modifier = Modifier.size(21.dp),
+                        )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
                             text = tab.title,
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             color = contentColor,
                             maxLines = 1,
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }

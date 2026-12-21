@@ -190,15 +190,15 @@ fun KnowledgeRoadmapScreen(
 
         // Hàng 2: Segmented Control 3 chế độ (Mindmap | Phân tầng | Đề ôn (N))
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(10.dp),
             color = surfaceSubtle,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 8.dp),
         ) {
             Row(
-                modifier = Modifier.padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 RoadmapModeSegmentButton(
                     text = "Mindmap",
@@ -242,16 +242,16 @@ fun KnowledgeRoadmapScreen(
                     val isSelected = mindmapState.selectedFilter == filter
                     Surface(
                         onClick = { onFilterChange(filter) },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (isSelected) StudyAiPalette.PrimaryCobalt else MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
                         border = if (isSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     ) {
                         Text(
                             text = label,
                             fontSize = 12.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
                 }
@@ -280,44 +280,39 @@ fun KnowledgeRoadmapScreen(
                 }
             } else if (filteredBranches.isEmpty()) {
                 item(key = "mindmap_empty") {
-                    Surface(
-                        shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 56.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AccountTree,
-                                contentDescription = null,
-                                tint = StudyAiPalette.PrimaryCobalt,
-                                modifier = Modifier.size(32.dp),
-                            )
-                            Text(
-                                text = if (mindmapState.branches.isEmpty()) {
-                                    "Chưa có Mindmap kiến thức cho môn học này"
-                                } else {
-                                    "Không có khái niệm phù hợp bộ lọc"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                text = if (mindmapState.branches.isEmpty()) {
-                                    "Hãy mở tab Tự học để tải tài liệu hoặc thêm slide bài giảng — StudyAI sẽ tự động dựng cây Mindmap 3 cấp."
-                                } else {
-                                    "Chạm \"Tất cả\" hoặc xóa từ khóa tìm kiếm để xem lại toàn bộ nhánh bài giảng."
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.AccountTree,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.size(30.dp),
+                        )
+                        Text(
+                            text = if (mindmapState.branches.isEmpty()) {
+                                "Chưa có sơ đồ kiến thức"
+                            } else {
+                                "Không tìm thấy khái niệm"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
+                        Text(
+                            text = if (mindmapState.branches.isEmpty()) {
+                                "Tải tài liệu ở mục Tự học để tạo sơ đồ và đề ôn cho môn này."
+                            } else {
+                                "Chọn \"Tất cả\" hoặc xóa từ khóa tìm kiếm."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
                     }
                 }
             } else if (viewMode == RoadmapViewMode.MINDMAP) {
@@ -724,17 +719,16 @@ private fun RoadmapModeSegmentButton(
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(7.dp),
         color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
-        shadowElevation = if (selected) 1.dp else 0.dp,
-        modifier = modifier.height(42.dp),
+        modifier = modifier.height(38.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Text(
                 text = text,
                 fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = if (selected) primaryTextColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
             )
         }
