@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -6,8 +7,9 @@ import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import fitz  # PyMuPDF
+from PIL import Image
 from pptx import Presentation
 
 logger = logging.getLogger("slide_extractor")
@@ -211,10 +213,243 @@ def _strip_control_chars(s: str) -> str:
     return _normalize_slide_symbols(_CTRL_CHARS_RE.sub("", s))
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$")
+
+
+def _is_markdown_table_block(text: str) -> bool:
+    s = (text or "").strip()
+    if "\n" not in s or not s.startswith("|"):
+        return False
+    rows = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(rows) < 2:
+        return False
+    return all(r.startswith("|") for r in rows) and bool(_MD_TABLE_SEP_RE.match(rows[1]))
+
+
+def _escape_md_table_cell(val: Any) -> str:
+    cleaned = _strip_control_chars(str(val if val is not None else ""))
+    cleaned = re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = re.sub(r" {2,}", " ", cleaned).strip()
+    return cleaned.replace("|", r"\|")
+
+
+def _format_2d_rows_as_markdown_table(rows: List[List[Any]]) -> Optional[str]:
+    if not rows or len(rows) < 2:
+        return None
+    col_count = max((len(r) for r in rows if r is not None), default=0)
+    if col_count < 2:
+        return None
+
+    cleaned_rows: List[List[str]] = []
+    for r in rows:
+        if r is None:
+            continue
+        padded = list(r) + [""] * max(0, col_count - len(r))
+        c_row = [_escape_md_table_cell(cell) for cell in padded[:col_count]]
+        if any(cell for cell in c_row):
+            cleaned_rows.append(c_row)
+
+    if len(cleaned_rows) < 2:
+        return None
+
+    total_cells = len(cleaned_rows) * col_count
+    non_empty_cells = sum(1 for row in cleaned_rows for cell in row if cell)
+    if (non_empty_cells / max(1, total_cells)) < 0.45:
+        return None
+
+    max_cell_len = max((len(cell) for row in cleaned_rows for cell in row), default=0)
+    if max_cell_len >= 240:
+        return None
+
+    active_col_indices = [
+        c_idx for c_idx in range(col_count) if any(row[c_idx] for row in cleaned_rows)
+    ]
+    if len(active_col_indices) < 2:
+        return None
+    if len(active_col_indices) < col_count:
+        cleaned_rows = [[row[c_idx] for c_idx in active_col_indices] for row in cleaned_rows]
+        col_count = len(active_col_indices)
+
+    header = "| " + " | ".join(cleaned_rows[0]) + " |"
+    sep = "| " + " | ".join(["---"] * col_count) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in cleaned_rows[1:]]
+    return "\n".join([header, sep] + body)
+
+
+def _clean_line_preserving_table(ln: str) -> str:
+    if not ln:
+        return ""
+    if "\n" in ln and _is_markdown_table_block(ln):
+        sublines = [
+            " ".join(_strip_control_chars(sub).split()).strip()
+            for sub in ln.splitlines()
+            if _strip_control_chars(sub).strip()
+        ]
+        return "\n".join(sublines)
+    return " ".join(_strip_control_chars(ln).split()).strip()
+
+
+def _average_hash_8x8(pil_img: Image.Image) -> str:
+    gray = pil_img.convert("L").resize((8, 8), Image.Resampling.LANCZOS)
+    pixels = list(gray.getdata())
+    avg = sum(pixels) / max(1, len(pixels))
+    bits = 0
+    for px in pixels:
+        bits = (bits << 1) | (1 if px >= avg else 0)
+    return f"{bits:016x}"
+
+
+def _compress_pil_or_bytes_to_slide_jpeg(
+    img_input: Union[bytes, Image.Image],
+    max_dim: int = 1080,
+    quality: int = 78,
+) -> Optional[Dict[str, Any]]:
+    try:
+        if isinstance(img_input, (bytes, bytearray)):
+            if not img_input or len(img_input) > 25 * 1024 * 1024:
+                return None
+            img = Image.open(io.BytesIO(img_input))
+            img.load()
+        else:
+            img = img_input
+
+        w, h = img.size
+        if w < 90 or h < 90:
+            return None
+        if (max(w, h) / max(1.0, float(min(w, h)))) > 9.5 and min(w, h) < 110:
+            return None
+
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb_img = bg
+        elif img.mode != "RGB":
+            rgb_img = img.convert("RGB")
+        else:
+            rgb_img = img
+
+        if rgb_img.width > max_dim or rgb_img.height > max_dim:
+            scale = min(max_dim / float(rgb_img.width), max_dim / float(rgb_img.height))
+            new_w = max(1, int(round(rgb_img.width * scale)))
+            new_h = max(1, int(round(rgb_img.height * scale)))
+            rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        ahash = _average_hash_8x8(rgb_img)
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="JPEG", quality=quality, optimize=True)
+        jpg_bytes = buf.getvalue()
+        if not jpg_bytes:
+            return None
+        return {
+            "jpeg_b64": base64.b64encode(jpg_bytes).decode("ascii"),
+            "width": rgb_img.width,
+            "height": rgb_img.height,
+            "ahash": ahash,
+        }
+    except Exception as err:
+        logger.debug(f"Skip slide image compression: {err}")
+        return None
+
+
+def _bbox_area(bb: Tuple[float, float, float, float]) -> float:
+    return max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
+
+
+def _bbox_intersection_area(
+    a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]
+) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    return max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+
+
+def _merge_nearby_bboxes(
+    bboxes: List[Tuple[float, float, float, float]], gap: float = 18.0
+) -> List[Tuple[float, float, float, float]]:
+    if not bboxes:
+        return []
+    merged = [tuple(float(v) for v in bb) for bb in bboxes]
+    changed = True
+    while changed:
+        changed = False
+        out: List[Tuple[float, float, float, float]] = []
+        used = [False] * len(merged)
+        for i in range(len(merged)):
+            if used[i]:
+                continue
+            cur = merged[i]
+            used[i] = True
+            for j in range(i + 1, len(merged)):
+                if used[j]:
+                    continue
+                other = merged[j]
+                if not (
+                    other[2] + gap < cur[0]
+                    or other[0] - gap > cur[2]
+                    or other[3] + gap < cur[1]
+                    or other[1] - gap > cur[3]
+                ):
+                    cur = (
+                        min(cur[0], other[0]),
+                        min(cur[1], other[1]),
+                        max(cur[2], other[2]),
+                        max(cur[3], other[3]),
+                    )
+                    used[j] = True
+                    changed = True
+            out.append(cur)
+        merged = out
+    return merged
+
+
+def _strip_ahash_and_dedup_deck_images(
+    raw_images_by_page: Dict[int, List[Dict[str, Any]]],
+    total_pages: int,
+    max_total_images: int = 30,
+) -> Dict[int, List[Dict[str, Any]]]:
+    ahash_pages: Dict[str, set[int]] = {}
+    if total_pages >= 3:
+        for p_idx, items in raw_images_by_page.items():
+            for it in items:
+                ah = it.get("ahash")
+                if ah:
+                    ahash_pages.setdefault(ah, set()).add(p_idx)
+    repeating_hashes = {ah for ah, pages in ahash_pages.items() if len(pages) >= 3}
+
+    candidates: List[Tuple[int, int, Dict[str, Any]]] = []
+    for p_idx in sorted(raw_images_by_page.keys()):
+        for it in raw_images_by_page[p_idx]:
+            if it.get("ahash") in repeating_hashes:
+                continue
+            score = int(it.get("width", 0)) * int(it.get("height", 0))
+            candidates.append((score, p_idx, it))
+
+    if len(candidates) > max_total_images:
+        candidates.sort(key=lambda x: (-x[0], x[1]))
+        candidates = candidates[:max_total_images]
+
+    candidates.sort(key=lambda x: x[1])
+    out: Dict[int, List[Dict[str, Any]]] = {}
+    for _, p_idx, it in candidates:
+        bucket = out.setdefault(p_idx, [])
+        bucket.append(
+            {
+                "index": len(bucket) + 1,
+                "jpeg_b64": it["jpeg_b64"],
+                "width": it["width"],
+                "height": it["height"],
+            }
+        )
+    return out
+
+
 def _merge_wrapped_slide_lines(lines: List[str], is_pdf_block: bool = False) -> List[str]:
     """
     Gom các dòng bị ngắt mềm giữa chừng câu (đặc biệt khi kết thúc bằng dấu ',' hoặc dòng sau bắt đầu bằng chữ thường)
-    mà vẫn giữ riêng các mục bullet, mã nguồn, công thức và nhãn trục đơn ký tự (x, y, z).
+    mà vẫn giữ riêng các mục bullet, bảng Markdown, mã nguồn, công thức và nhãn trục đơn ký tự (x, y, z).
     """
     if not lines:
         return []
@@ -226,7 +461,7 @@ def _merge_wrapped_slide_lines(lines: List[str], is_pdf_block: bool = False) -> 
 
     merged: List[str] = []
     for raw_ln in lines:
-        raw_s = " ".join(_strip_control_chars(raw_ln).split()).strip()
+        raw_s = _clean_line_preserving_table(raw_ln)
         if not raw_s:
             continue
         if not merged:
@@ -234,6 +469,9 @@ def _merge_wrapped_slide_lines(lines: List[str], is_pdf_block: bool = False) -> 
             continue
 
         prev = merged[-1]
+        if raw_s.startswith("|") or prev.startswith("|") or "\n" in raw_s or "\n" in prev:
+            merged.append(raw_s)
+            continue
         starts_list = bool(_LIST_MARKER_START_RE.match(raw_s)) or raw_s.startswith("[Hình minh họa]")
         if starts_list or prev.startswith("[Hình minh họa]"):
             merged.append(raw_s)
@@ -532,15 +770,21 @@ def _ocr_garbled_pdf_pages_gemini(doc: Any, page_numbers_1based: List[int]) -> D
     return results
 
 
-def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Slide") -> Dict[str, Any]:
+def _build_slide_dict(
+    page_idx: int,
+    lines: List[str],
+    default_prefix: str = "Slide",
+    images: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     clean_lines = [
-        " ".join(_strip_control_chars(ln).split()).strip()
+        _clean_line_preserving_table(ln)
         for ln in lines
-        if ln and _strip_control_chars(ln).strip()
+        if ln and _clean_line_preserving_table(ln)
     ]
     clean_lines = _merge_wrapped_slide_lines(clean_lines, is_pdf_block=False)
-    title = clean_lines[0] if clean_lines else f"{default_prefix} {page_idx}"
-    bullets = clean_lines[1:] if len(clean_lines) > 1 else clean_lines
+    first_non_table = next((ln for ln in clean_lines if not ln.startswith("|")), None)
+    title = first_non_table if first_non_table else f"{default_prefix} {page_idx}"
+    bullets = clean_lines[1:] if (clean_lines and clean_lines[0] == title and len(clean_lines) > 1) else clean_lines
     raw_text = "\n".join(clean_lines)
     term_info = extract_slide_terms_and_bilingual_pairs(raw_text)
     return {
@@ -551,6 +795,7 @@ def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Sl
         "extracted_terms": term_info["domain_terms"],
         "bilingual_pairs": term_info["bilingual_pairs"],
         "qdrant_point_id": str(uuid.uuid4()),
+        "images": images or [],
     }
 
 
@@ -558,8 +803,10 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
     """
     Đọc file PDF (từ đường dẫn hoặc bytes):
     - Chuẩn hóa ký hiệu Wingdings/Symbol & ghép dòng ngắt mềm / dấu phẩy.
+    - Trích xuất bảng Markdown (`find_tables()`) không trùng lặp văn bản nằm trong bbox bảng.
+    - Trích xuất & nén JPEG ảnh minh họa lớn (loại bỏ logo/nền lặp >= 3 trang qua xref + average-hash).
     - Lọc bỏ footer bản quyền MIT/OCW.
-    - Tự động gọi Gemini Vision (có cache SHA-256) cho trang lỗi font CMap HOẶC trang chủ yếu là ảnh/biểu đồ/ảnh chụp công thức.
+    - Giữ nguyên logic Gemini Vision OCR (có cache SHA-256 _v2) để không tốn thêm quota.
     """
     if isinstance(pdf_source, (bytes, bytearray)):
         doc = fitz.open(stream=bytes(pdf_source), filetype="pdf")
@@ -568,19 +815,62 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
     else:
         doc = fitz.open(pdf_source)
 
+    total_pages = len(doc)
+    xref_page_sets: Dict[int, set[int]] = {}
+    if total_pages >= 3:
+        for p_idx, pg in enumerate(doc, start=1):
+            try:
+                for img_tuple in pg.get_images(full=True):
+                    xref = int(img_tuple[0]) if img_tuple else 0
+                    if xref > 0:
+                        xref_page_sets.setdefault(xref, set()).add(p_idx)
+            except Exception:
+                pass
+    repeating_xrefs = {xr for xr, pages in xref_page_sets.items() if len(pages) >= 3}
+
     page_lines_raw: List[List[str]] = []
+    raw_images_by_page: Dict[int, List[Dict[str, Any]]] = {}
     garbled_pages: set[int] = set()
     visual_only_pages: List[int] = []
     pages_to_ocr: List[int] = []
 
     for page_idx, page in enumerate(doc, start=1):
+        # 1. Trích xuất bảng Markdown thực thụ trước để loại trừ chữ trùng lặp trong bbox bảng
+        table_bboxes: List[Tuple[float, float, float, float]] = []
+        page_items: List[Tuple[float, float, str]] = []
+        try:
+            tbl_finder = page.find_tables()
+            for tab in (tbl_finder.tables if tbl_finder is not None else []):
+                try:
+                    md_tbl = _format_2d_rows_as_markdown_table(tab.extract())
+                    if md_tbl and tab.bbox and len(tab.bbox) == 4:
+                        tx0, ty0, tx1, ty1 = (float(v) for v in tab.bbox)
+                        table_bboxes.append((tx0 - 4.0, ty0 - 4.0, tx1 + 4.0, ty1 + 4.0))
+                        page_items.append((round(ty0, 1), round(tx0, 1), md_tbl))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
         blocks = sorted(page.get_text("blocks"), key=lambda b: (round(b[1], 1), round(b[0], 1)))
-        lines: List[str] = []
         raw_chunks: List[str] = []
         boilerplate_backup: List[str] = []
         for b in blocks:
             if b[6] == 0:
                 raw_chunks.append(b[4])
+                bx0, by0, bx1, by1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                b_area = max(1.0, _bbox_area((bx0, by0, bx1, by1)))
+                inside_table = False
+                for tbb in table_bboxes:
+                    if (tbb[0] <= cx <= tbb[2] and tbb[1] <= cy <= tbb[3]) or (
+                        _bbox_intersection_area((bx0, by0, bx1, by1), tbb) / b_area >= 0.60
+                    ):
+                        inside_table = True
+                        break
+                if inside_table:
+                    continue
+
                 block_lines: List[str] = []
                 for line in b[4].splitlines():
                     cleaned = " ".join(_strip_control_chars(line).split()).strip()
@@ -590,27 +880,76 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
                         boilerplate_backup.append(cleaned)
                         continue
                     block_lines.append(cleaned)
-                lines.extend(_merge_wrapped_slide_lines(block_lines, is_pdf_block=True))
+                for m_ln in _merge_wrapped_slide_lines(block_lines, is_pdf_block=True):
+                    page_items.append((round(by0, 1), round(bx0, 1), m_ln))
+
+        page_items.sort(key=lambda it: (it[0], it[1]))
+        lines = [it[2] for it in page_items]
 
         raw_page_text = "\n".join(raw_chunks)
         is_garbled = _is_garbled_pdf_page_text(raw_page_text)
 
         # Tính tổng diện tích ảnh có ý nghĩa (bỏ logo/icon nhỏ < 4% diện tích trang)
-        rect_area = max(1.0, float(page.rect.width * page.rect.height))
+        # đồng thời gom vùng ảnh (không lặp >= 3 trang) để crop giữ mũi tên vector / tránh lỗi CMYK
+        page_rect = page.rect
+        rect_area = max(1.0, float(page_rect.width * page_rect.height))
         img_area_ratio = 0.0
+        candidate_img_bboxes: List[Tuple[float, float, float, float]] = []
         try:
-            for inf in page.get_image_info():
+            try:
+                img_infos = page.get_image_info(xrefs=True)
+            except TypeError:
+                img_infos = page.get_image_info()
+            for inf in img_infos:
                 bb = inf.get("bbox")
-                if bb and len(bb) == 4:
-                    item_ratio = max(0.0, (bb[2] - bb[0]) * (bb[3] - bb[1])) / rect_area
-                    if item_ratio >= 0.04:
-                        img_area_ratio += item_ratio
+                if not bb or len(bb) != 4:
+                    continue
+                clipped = (
+                    max(float(page_rect.x0), float(bb[0])),
+                    max(float(page_rect.y0), float(bb[1])),
+                    min(float(page_rect.x1), float(bb[2])),
+                    min(float(page_rect.y1), float(bb[3])),
+                )
+                c_area = _bbox_area(clipped)
+                item_ratio = c_area / rect_area
+                if item_ratio < 0.04:
+                    continue
+                img_area_ratio += item_ratio
+                xref = int(inf.get("xref") or 0)
+                if xref > 0 and xref in repeating_xrefs:
+                    continue
+                if any(_bbox_intersection_area(clipped, tbb) / max(1.0, c_area) >= 0.85 for tbb in table_bboxes):
+                    continue
+                candidate_img_bboxes.append(clipped)
         except Exception:
             img_area_ratio = 0.0
 
         # Chỉ giữ dòng boilerplate nếu trang hoàn toàn trống VÀ không có ảnh lớn
         if not lines and boilerplate_backup and img_area_ratio < 0.14:
             lines = boilerplate_backup[:2]
+
+        if candidate_img_bboxes:
+            merged_bboxes = _merge_nearby_bboxes(candidate_img_bboxes, gap=18.0)
+            merged_bboxes.sort(key=lambda bb: (round(bb[1], 1), round(bb[0], 1)))
+            if len(merged_bboxes) > 2:
+                # Ưu tiên 2 vùng ảnh lớn nhất trên trang, rồi sắp lại từ trên xuống dưới
+                merged_bboxes = sorted(merged_bboxes, key=lambda bb: -_bbox_area(bb))[:2]
+                merged_bboxes.sort(key=lambda bb: (round(bb[1], 1), round(bb[0], 1)))
+            page_compressed: List[Dict[str, Any]] = []
+            for mb in merged_bboxes:
+                try:
+                    clip_rect = fitz.Rect(mb) & page_rect
+                    if clip_rect.is_empty or clip_rect.width < 40 or clip_rect.height < 40:
+                        continue
+                    pix = page.get_pixmap(clip=clip_rect, dpi=150, alpha=False)
+                    pil_crop = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    comp = _compress_pil_or_bytes_to_slide_jpeg(pil_crop, max_dim=1080, quality=78)
+                    if comp is not None:
+                        page_compressed.append(comp)
+                except Exception as crop_err:
+                    logger.debug(f"Skip PDF crop on page {page_idx}: {crop_err}")
+            if page_compressed:
+                raw_images_by_page[page_idx] = page_compressed
 
         page_lines_raw.append(lines)
         clean_char_len = sum(len(x) for x in lines)
@@ -629,6 +968,10 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
             f"garbled={sorted(garbled_pages)}, visual_only={visual_only_pages}"
         )
         ocr_map = _ocr_garbled_pdf_pages_gemini(doc, pages_to_ocr)
+
+    page_images_map = _strip_ahash_and_dedup_deck_images(
+        raw_images_by_page, total_pages=total_pages, max_total_images=30
+    )
 
     slides: List[Dict[str, Any]] = []
     for page_idx, raw_lines in enumerate(page_lines_raw, start=1):
@@ -650,20 +993,41 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
                 final_lines = ocr_lines
         else:
             final_lines = raw_lines or [f"[Trang {page_idx}: Nội dung hình ảnh / sơ đồ]"]
-        slides.append(_build_slide_dict(page_idx, final_lines, default_prefix="Slide"))
+        slides.append(
+            _build_slide_dict(
+                page_idx,
+                final_lines,
+                default_prefix="Slide",
+                images=page_images_map.get(page_idx, []),
+            )
+        )
 
     doc.close()
     return slides
 
 
 def extract_pptx_slide_deck(pptx_source: Union[str, bytes, io.BytesIO]) -> List[Dict[str, Any]]:
-    """Đọc file PPTX (từ đường dẫn hoặc bytes), tách cấu trúc từng trang và OCR ảnh/biểu đồ lớn nếu slide ít chữ."""
+    """Đọc file PPTX (từ đường dẫn hoặc bytes), trích bảng Markdown, nén ảnh lớn (bỏ nền/logo lặp >= 3 trang) và giữ nguyên Vision OCR."""
     if isinstance(pptx_source, (bytes, bytearray)):
         prs = Presentation(io.BytesIO(pptx_source))
     else:
         prs = Presentation(pptx_source)
 
+    total_slides = len(prs.slides)
+    sha_slide_sets: Dict[str, set[int]] = {}
+    if total_slides >= 3:
+        for page_idx, slide in enumerate(prs.slides, start=1):
+            for shape in slide.shapes:
+                try:
+                    img = getattr(shape, "image", None)
+                    if img is not None and img.blob and len(img.blob) >= 18000:
+                        sha_slide_sets.setdefault(hashlib.sha256(img.blob).hexdigest(), set()).add(page_idx)
+                except Exception:
+                    pass
+    repeating_shas = {h for h, pages in sha_slide_sets.items() if len(pages) >= 3}
+
     raw_slides_lines: List[List[str]] = []
+    raw_images_by_page: Dict[int, List[Dict[str, Any]]] = {}
     img_jobs: List[tuple[int, bytes, str]] = []
 
     for page_idx, slide in enumerate(prs.slides, start=1):
@@ -678,21 +1042,66 @@ def extract_pptx_slide_deck(pptx_source: Union[str, bytes, io.BytesIO]) -> List[
 
         best_blob: Optional[bytes] = None
         best_mime = "image/png"
+        slide_img_blobs: List[bytes] = []
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for para in shape.text_frame.paragraphs:
                     cleaned = " ".join(_strip_control_chars(para.text).split()).strip()
                     if cleaned and not cleaned.isdigit() and cleaned != lines[0]:
                         lines.append(cleaned)
+            elif getattr(shape, "has_table", False):
+                try:
+                    tbl = shape.table
+                    col_count = len(tbl.columns)
+                    seen_tcs: set[Any] = set()
+                    tbl_rows: List[List[str]] = []
+                    for row in tbl.rows:
+                        r_cells: List[str] = []
+                        row_cells_ref = list(row.cells)
+                        for c_idx in range(min(col_count, len(row_cells_ref))):
+                            cell = row_cells_ref[c_idx]
+                            tc_obj = getattr(cell, "_tc", None)
+                            if tc_obj is not None:
+                                if tc_obj in seen_tcs:
+                                    r_cells.append("")
+                                else:
+                                    seen_tcs.add(tc_obj)
+                                    r_cells.append(cell.text or "")
+                            else:
+                                r_cells.append(cell.text or "")
+                        tbl_rows.append(r_cells)
+                    md_tbl = _format_2d_rows_as_markdown_table(tbl_rows)
+                    if md_tbl:
+                        lines.append(md_tbl)
+                    else:
+                        for r_cells in tbl_rows:
+                            non_emp = [c.strip().replace("\n", " ") for c in r_cells if c and c.strip()]
+                            if non_emp:
+                                lines.append(" — ".join(non_emp))
+                except Exception as tbl_err:
+                    logger.debug(f"Skip PPTX table on slide {page_idx}: {tbl_err}")
             else:
                 try:
                     img = getattr(shape, "image", None)
                     if img is not None and img.blob and len(img.blob) >= 18000:
+                        blob_sha = hashlib.sha256(img.blob).hexdigest()
                         if best_blob is None or len(img.blob) > len(best_blob):
                             best_blob = img.blob
                             best_mime = img.content_type or "image/png"
+                        if blob_sha not in repeating_shas:
+                            slide_img_blobs.append(img.blob)
                 except Exception:
                     pass
+
+        if slide_img_blobs:
+            slide_img_blobs.sort(key=len, reverse=True)
+            page_comp: List[Dict[str, Any]] = []
+            for blob in slide_img_blobs[:2]:
+                comp = _compress_pil_or_bytes_to_slide_jpeg(blob, max_dim=1080, quality=78)
+                if comp is not None:
+                    page_comp.append(comp)
+            if page_comp:
+                raw_images_by_page[page_idx] = page_comp
 
         body_len = sum(len(x) for x in lines if x != f"Slide {page_idx}")
         if best_blob is not None and body_len < 90 and len(img_jobs) < 12:
@@ -700,6 +1109,9 @@ def extract_pptx_slide_deck(pptx_source: Union[str, bytes, io.BytesIO]) -> List[
         raw_slides_lines.append(lines)
 
     ocr_map = _ocr_embedded_images_batch(img_jobs) if img_jobs else {}
+    page_images_map = _strip_ahash_and_dedup_deck_images(
+        raw_images_by_page, total_pages=total_slides, max_total_images=30
+    )
     slides = []
     for page_idx, lines in enumerate(raw_slides_lines, start=1):
         extra = ocr_map.get(page_idx) or []
@@ -711,7 +1123,14 @@ def extract_pptx_slide_deck(pptx_source: Union[str, bytes, io.BytesIO]) -> List[
                 for ex in extra:
                     if ex.lower() not in existing_low:
                         lines.append(ex)
-        slides.append(_build_slide_dict(page_idx, lines, default_prefix="Slide"))
+        slides.append(
+            _build_slide_dict(
+                page_idx,
+                lines,
+                default_prefix="Slide",
+                images=page_images_map.get(page_idx, []),
+            )
+        )
 
     return slides
 
@@ -939,16 +1358,29 @@ def extract_docx_slide_deck(docx_source: Union[str, bytes, io.BytesIO]) -> List[
     current_imgs: List[tuple[bytes, str]] = []
     _draw_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
     _rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    _vml_ns = "urn:schemas-microsoft-com:vml"
+    _office_ns = "urn:schemas-microsoft-com:office:office"
 
     def _collect_paragraph_images(elem) -> List[tuple[bytes, str]]:
         found: List[tuple[bytes, str]] = []
+        seen_rids: set[str] = set()
+        rids: List[str] = []
         for blip in elem.iter(f"{{{_draw_ns}}}blip"):
             rid = blip.attrib.get(f"{{{_rel_ns}}}embed")
-            if rid and rid in doc.part.related_parts:
+            if rid and rid not in seen_rids:
+                seen_rids.add(rid)
+                rids.append(rid)
+        for vimg in elem.iter(f"{{{_vml_ns}}}imagedata"):
+            rid = vimg.attrib.get(f"{{{_rel_ns}}}id") or vimg.attrib.get(f"{{{_office_ns}}}relid")
+            if rid and rid not in seen_rids:
+                seen_rids.add(rid)
+                rids.append(rid)
+        for rid in rids:
+            if rid in doc.part.related_parts:
                 try:
                     part = doc.part.related_parts[rid]
                     blob = part.blob
-                    if blob and len(blob) >= 18000:
+                    if blob and 18000 <= len(blob) <= 25 * 1024 * 1024:
                         found.append((blob, part.content_type or "image/png"))
                 except Exception:
                     pass
@@ -990,36 +1422,98 @@ def extract_docx_slide_deck(docx_source: Union[str, bytes, io.BytesIO]) -> List[
                 _flush_current()
 
         elif ltag == "tbl":
+            tbl_imgs = _collect_paragraph_images(child)
+            if tbl_imgs:
+                current_imgs.extend(tbl_imgs)
+            tbl_rows: List[List[str]] = []
+            fallback_lines: List[str] = []
             for tr in child.findall(f"{{{_WORD_NS}}}tr"):
-                cells_txt = []
+                row_cells: List[str] = []
                 for tc in tr.findall(f"{{{_WORD_NS}}}tc"):
-                    cell_parts = []
-                    for p in tc.findall(f"{{{_WORD_NS}}}p"):
-                        p_meta = _extract_paragraph_text_and_meta(p)
-                        if p_meta["text"]:
-                            cell_parts.append(p_meta["text"].replace("\n", " "))
-                    cell_joined = " ".join(cell_parts).strip()
-                    if cell_joined:
-                        cells_txt.append(cell_joined)
-                if cells_txt:
-                    row_line = " | ".join(cells_txt)
-                    if row_line not in current_lines:
-                        current_lines.append(row_line)
+                    tcPr = tc.find(f"{{{_WORD_NS}}}tcPr")
+                    span = 1
+                    is_vmerge_cont = False
+                    if tcPr is not None:
+                        gs = tcPr.find(f"{{{_WORD_NS}}}gridSpan")
+                        if gs is not None:
+                            try:
+                                span = max(1, int(gs.attrib.get(f"{{{_WORD_NS}}}val") or gs.attrib.get("val") or "1"))
+                            except Exception:
+                                span = 1
+                        vm = tcPr.find(f"{{{_WORD_NS}}}vMerge")
+                        if vm is not None:
+                            vm_val = (vm.attrib.get(f"{{{_WORD_NS}}}val") or vm.attrib.get("val") or "").lower()
+                            if vm_val != "restart":
+                                is_vmerge_cont = True
+
+                    if is_vmerge_cont:
+                        cell_joined = ""
+                    else:
+                        cell_parts = []
+                        for p in tc.findall(f"{{{_WORD_NS}}}p"):
+                            p_meta = _extract_paragraph_text_and_meta(p)
+                            if p_meta["text"]:
+                                cell_parts.append(p_meta["text"].replace("\n", " "))
+                        cell_joined = " ".join(cell_parts).strip()
+
+                    row_cells.append(cell_joined)
+                    if span > 1:
+                        row_cells.extend([""] * (span - 1))
+
+                if any(c for c in row_cells):
+                    tbl_rows.append(row_cells)
+                    non_emp = [c for c in row_cells if c]
+                    if non_emp:
+                        fallback_lines.append(" — ".join(non_emp))
+
+            md_tbl = _format_2d_rows_as_markdown_table(tbl_rows)
+            if md_tbl:
+                current_lines.append(md_tbl)
+            else:
+                for fl in fallback_lines:
+                    if fl not in current_lines:
+                        current_lines.append(fl)
 
     _flush_current()
 
+    total_sections = len(sections)
+    sha_sec_sets: Dict[str, set[int]] = {}
+    if total_sections >= 3:
+        for s_idx, imgs in enumerate(section_img_blobs, start=1):
+            for blob, _mime in imgs:
+                sha_sec_sets.setdefault(hashlib.sha256(blob).hexdigest(), set()).add(s_idx)
+    repeating_shas = {h for h, pages in sha_sec_sets.items() if len(pages) >= 3}
+
+    raw_images_by_page: Dict[int, List[Dict[str, Any]]] = {}
     img_jobs: List[tuple[int, bytes, str]] = []
     for idx, (sec_lines, imgs) in enumerate(zip(sections, section_img_blobs), start=1):
         text_len = sum(len(x) for x in sec_lines)
-        if imgs and text_len < 90 and len(img_jobs) < 10:
-            best_blob, best_mime = max(imgs, key=lambda pair: len(pair[0]))
-            img_jobs.append((idx, best_blob, best_mime))
+        if imgs:
+            uniq_imgs = [
+                pair for pair in imgs if hashlib.sha256(pair[0]).hexdigest() not in repeating_shas
+            ]
+            uniq_imgs.sort(key=lambda pair: len(pair[0]), reverse=True)
+            page_comp: List[Dict[str, Any]] = []
+            for blob, _mime in uniq_imgs[:2]:
+                comp = _compress_pil_or_bytes_to_slide_jpeg(blob, max_dim=1080, quality=78)
+                if comp is not None:
+                    page_comp.append(comp)
+            if page_comp:
+                raw_images_by_page[idx] = page_comp
+            if text_len < 90 and len(img_jobs) < 10:
+                best_blob, best_mime = max(imgs, key=lambda pair: len(pair[0]))
+                img_jobs.append((idx, best_blob, best_mime))
+
     ocr_map = _ocr_embedded_images_batch(img_jobs) if img_jobs else {}
+    page_images_map = _strip_ahash_and_dedup_deck_images(
+        raw_images_by_page, total_pages=total_sections, max_total_images=30
+    )
 
     # Nếu tài liệu chỉ có 1 dòng ngắn duy nhất (VD: 1 đề bài toán ngắn), tách tên đề bài và nội dung để luôn có heading + nội dung
     slides: List[Dict[str, Any]] = []
     for idx, sec_lines in enumerate(sections, start=1):
         normalized_lines = list(sec_lines)
+        sec_images = page_images_map.get(idx, [])
         extra_ocr = ocr_map.get(idx) or []
         if extra_ocr:
             existing_low = {ln.lower() for ln in normalized_lines}
@@ -1027,15 +1521,25 @@ def extract_docx_slide_deck(docx_source: Union[str, bytes, io.BytesIO]) -> List[
                 if ex.lower() not in existing_low:
                     normalized_lines.append(ex)
         if not normalized_lines:
-            continue
-        if len(normalized_lines) == 1 and len(normalized_lines[0]) >= 65:
+            if sec_images:
+                normalized_lines = [f"Phần {idx}: Hình minh họa"]
+            else:
+                continue
+        if len(normalized_lines) == 1 and len(normalized_lines[0]) >= 65 and not normalized_lines[0].startswith("|"):
             single = normalized_lines[0]
             colon_pos = single.find(":")
             if 3 <= colon_pos <= 60:
                 normalized_lines = [single[:colon_pos].strip(), single[colon_pos + 1 :].strip()]
             else:
                 normalized_lines = [f"Phần {idx}: Nội dung chính", single]
-        slides.append(_build_slide_dict(idx, normalized_lines, default_prefix="Phần"))
+        slides.append(
+            _build_slide_dict(
+                idx,
+                normalized_lines,
+                default_prefix="Phần",
+                images=sec_images,
+            )
+        )
 
     return slides
 
@@ -1051,10 +1555,28 @@ def extract_text_slide_deck(text_source: Union[str, bytes, io.BytesIO]) -> List[
 
     sections: List[List[str]] = []
     curr: List[str] = []
-    for ln in raw.splitlines():
-        cleaned = " ".join(ln.split()).strip()
+    raw_lines = raw.splitlines()
+    i = 0
+    while i < len(raw_lines):
+        cleaned = " ".join(raw_lines[i].split()).strip()
         if not cleaned:
+            i += 1
             continue
+        if cleaned.startswith("|"):
+            tbl_buf: List[str] = []
+            while i < len(raw_lines):
+                sub = " ".join(raw_lines[i].split()).strip()
+                if sub.startswith("|"):
+                    tbl_buf.append(sub)
+                    i += 1
+                else:
+                    break
+            if len(tbl_buf) >= 2 and _MD_TABLE_SEP_RE.match(tbl_buf[1]):
+                curr.append("\n".join(tbl_buf))
+            else:
+                curr.extend(tbl_buf)
+            continue
+
         is_md_h = cleaned.startswith("# ") or cleaned.startswith("## ") or bool(_MAJOR_SECTION_HEADER_RE.match(cleaned))
         cleaned_no_hash = cleaned.lstrip("#").strip()
         if is_md_h and len(curr) >= 2:
@@ -1064,6 +1586,7 @@ def extract_text_slide_deck(text_source: Union[str, bytes, io.BytesIO]) -> List[
         if len(curr) >= 10 and not is_md_h:
             sections.append(curr)
             curr = []
+        i += 1
     if curr:
         sections.append(curr)
 

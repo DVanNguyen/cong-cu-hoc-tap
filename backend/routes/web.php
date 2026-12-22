@@ -7,6 +7,9 @@ Route::get('/', function () {
 });
 
 Route::get('storage/{path}', function ($path) {
+    if (str_contains($path, '..')) {
+        abort(404);
+    }
     $fullPath = storage_path('app/public/' . $path);
     if (!file_exists($fullPath)) {
         abort(404);

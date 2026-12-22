@@ -4,6 +4,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -30,6 +33,7 @@ import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Code
@@ -44,11 +48,14 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.TipsAndUpdates
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.outlined.OutlinedFlag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -60,21 +67,34 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.ImageLoader
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import com.studyai.data.api.ApiClient
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -127,6 +147,7 @@ data class SlideDocumentBlockUi(
     val blockId: String,
     val kind: String = "bullet",
     val originalSlideText: String,
+    val imageUrl: String? = null,
     val isCurrentlySpoken: Boolean = false,
     val isMarkedConfused: Boolean = false,
     val inlineNotes: List<InlineLecturerNote> = emptyList(),
@@ -171,6 +192,56 @@ private val MATH_SYM_REGEX = Regex("""[∑∫√±≤≥≠≈∞∂∇∈∉⊂
 private val MATH_FUNC_REGEX = Regex("""\b(?:lim|log|ln|sin|cos|tan|argmax|argmin|max|min|sup|inf)\s*(?:_|\(|\^)|\b[fghpP]\([A-Za-z0-9,|\s]+\)\s*=""")
 private val MATH_STRUCT_REGEX = Regex("""(?:[+\-*/^²³Δπλθσαβ]|_[0-9a-zA-Z]|\([xi0-9,+\-]+\)|\b[a-zA-ZΔ]\s*=)""")
 private val NUMBERED_PREFIX_REGEX = Regex("""^(?:\d{1,2}[.)]|[a-zA-Z][.)]|[IVX]{1,4}\.)\s+""")
+private val MD_TABLE_SEP_REGEX = Regex("""^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$""")
+private val UNESCAPED_PIPE_SPLIT_REGEX = Regex("""(?<!\\)\|""")
+
+private object StudyAiSlideImageLoader {
+    @Volatile
+    private var instance: ImageLoader? = null
+
+    fun get(context: android.content.Context): ImageLoader {
+        return instance ?: synchronized(this) {
+            instance ?: ImageLoader.Builder(context.applicationContext)
+                .okHttpClient(ApiClient.imageOkHttpClient)
+                .crossfade(true)
+                .build()
+                .also { instance = it }
+        }
+    }
+}
+
+private fun isMarkdownTableText(text: String): Boolean {
+    val trimmed = text.trim()
+    if (!trimmed.contains('\n') || !trimmed.startsWith('|')) return false
+    val rows = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (rows.size < 2) return false
+    return rows.all { it.startsWith('|') } && MD_TABLE_SEP_REGEX.matches(rows[1])
+}
+
+private fun parseMarkdownTable(raw: String): List<List<String>> {
+    val pipeLines = raw.lines().map { it.trim() }.filter { it.startsWith('|') }
+    if (pipeLines.size < 2) return emptyList()
+    val dataLines = if (MD_TABLE_SEP_REGEX.matches(pipeLines[1])) {
+        listOf(pipeLines[0]) + pipeLines.drop(2)
+    } else {
+        pipeLines
+    }
+    val parsed = dataLines.map { rowLine ->
+        var body = rowLine.trim()
+        if (body.startsWith('|')) body = body.substring(1)
+        if (body.endsWith('|') && !body.endsWith("\\|")) body = body.substring(0, body.length - 1)
+        UNESCAPED_PIPE_SPLIT_REGEX.split(body).map { cell ->
+            cell.replace("\\|", "|")
+                .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+                .trim()
+        }
+    }
+    val colCount = parsed.maxOfOrNull { it.size } ?: 0
+    if (colCount < 2 || parsed.size < 2) return emptyList()
+    return parsed.map { row ->
+        if (row.size >= colCount) row else row + List(colCount - row.size) { "" }
+    }
+}
 
 private fun sanitizeSlideDisplayText(raw: String): String {
     if (raw.isEmpty()) return raw
@@ -217,7 +288,7 @@ private fun detectSpecialBlockKind(text: String): String? {
 private fun coalesceWrappedBlocksForDisplay(blocks: List<SlideDocumentBlockUi>): List<SlideDocumentBlockUi> {
     if (blocks.isEmpty()) return emptyList()
     val sanitized = blocks.map { it.copy(originalSlideText = sanitizeSlideDisplayText(it.originalSlideText)) }
-        .filter { it.originalSlideText.isNotEmpty() }
+        .filter { it.originalSlideText.isNotEmpty() || !it.imageUrl.isNullOrBlank() }
     if (sanitized.size <= 1) return sanitized
 
     val merged = mutableListOf<SlideDocumentBlockUi>()
@@ -232,6 +303,10 @@ private fun coalesceWrappedBlocksForDisplay(blocks: List<SlideDocumentBlockUi>):
 
         val canMerge = prev.kind == "bullet" &&
             curr.kind == "bullet" &&
+            prev.imageUrl.isNullOrBlank() &&
+            curr.imageUrl.isNullOrBlank() &&
+            !isMarkdownTableText(prevText) &&
+            !isMarkdownTableText(currText) &&
             prev.isMarkedConfused == curr.isMarkedConfused &&
             prevText.length > 1 &&
             currText.length > 1 &&
@@ -314,6 +389,7 @@ fun InlineSlideNoteDocumentScreen(
     var activePopupConceptSlide by remember { mutableStateOf<Int?>(null) }
     var editingNote by remember { mutableStateOf<InlineLecturerNote?>(null) }
     var editDraftText by remember { mutableStateOf("") }
+    var zoomedImagePayload by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showConfusedOnly by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
@@ -503,6 +579,7 @@ fun InlineSlideNoteDocumentScreen(
                             editDraftText = note.explanationText
                         },
                         onDeleteNote = onDeleteNote,
+                        onOpenZoom = { url, caption -> zoomedImagePayload = url to caption },
                     )
                 }
 
@@ -584,6 +661,14 @@ fun InlineSlideNoteDocumentScreen(
                 }
             }
         }
+    }
+
+    zoomedImagePayload?.let { (imgUrl, imgCaption) ->
+        ZoomableImageDialog(
+            imageUrl = imgUrl,
+            caption = imgCaption,
+            onDismiss = { zoomedImagePayload = null },
+        )
     }
 
     editingNote?.let { note ->
@@ -835,6 +920,7 @@ fun CompactAudioPlayerBar(
     }
 }
 
+
 private fun formatMsLabel(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     return "%02d:%02d".format(totalSec / 60L, totalSec % 60L)
@@ -848,6 +934,7 @@ private fun AnnotatedSlidePageCard(
     onPlayTimestamp: (Float) -> Unit,
     onStartEditNote: (InlineLecturerNote) -> Unit,
     onDeleteNote: (String) -> Unit,
+    onOpenZoom: (String, String) -> Unit = { _, _ -> },
 ) {
     val semantics = StudyAiExtras.colors
     val displayTitle = remember(page.slideTitle, page.pageNumber) {
@@ -934,11 +1021,13 @@ private fun AnnotatedSlidePageCard(
                     onPlayTimestamp = onPlayTimestamp,
                     onStartEditNote = onStartEditNote,
                     onDeleteNote = onDeleteNote,
+                    onOpenZoom = onOpenZoom,
                 )
             }
         }
     }
 }
+
 
 @Composable
 private fun SlideBlockRow(
@@ -948,10 +1037,20 @@ private fun SlideBlockRow(
     onPlayTimestamp: (Float) -> Unit,
     onStartEditNote: (InlineLecturerNote) -> Unit,
     onDeleteNote: (String) -> Unit,
+    onOpenZoom: (String, String) -> Unit = { _, _ -> },
 ) {
     val semantics = StudyAiExtras.colors
-    val specialKind = remember(block.originalSlideText) {
-        detectSpecialBlockKind(block.originalSlideText)
+    val resolvedImageUrl = remember(block.imageUrl) { ApiClient.resolveMediaUrl(block.imageUrl) }
+    val tableRows = remember(block.kind, block.originalSlideText) {
+        if (block.kind == "table" || isMarkdownTableText(block.originalSlideText)) {
+            parseMarkdownTable(block.originalSlideText)
+        } else {
+            emptyList()
+        }
+    }
+    val specialKind = remember(block.originalSlideText, resolvedImageUrl, tableRows) {
+        if (!resolvedImageUrl.isNullOrBlank() || tableRows.size >= 2) null
+        else detectSpecialBlockKind(block.originalSlideText)
     }
     val isSpecialBox = specialKind != null
     val isCaptionLine = block.originalSlideText.startsWith("[Hình minh họa]")
@@ -989,7 +1088,19 @@ private fun SlideBlockRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    if (isSpecialBox) {
+                    if (!resolvedImageUrl.isNullOrBlank()) {
+                        SlideImageCard(
+                            imageUrl = resolvedImageUrl,
+                            caption = block.originalSlideText,
+                            onZoomClick = { onOpenZoom(resolvedImageUrl, block.originalSlideText) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else if (tableRows.size >= 2) {
+                        SlideTableCard(
+                            rows = tableRows,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else if (isSpecialBox) {
                         val isFormulaBox = specialKind == "formula"
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -1330,6 +1441,358 @@ fun LecturerNoteCallout(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(10.dp),
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlideImageCard(
+    imageUrl: String,
+    caption: String,
+    onZoomClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { StudyAiSlideImageLoader.get(context) }
+    val semantics = StudyAiExtras.colors
+
+    DisableSelection {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 320.dp)
+                        .clickable { onZoomClick() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SubcomposeAsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(imageUrl)
+                            .crossfade(true)
+                            .build(),
+                        imageLoader = imageLoader,
+                        contentDescription = caption.ifBlank { "Hình minh họa từ slide" },
+                        contentScale = ContentScale.FillWidth,
+                        loading = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(140.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        },
+                        error = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(110.dp)
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.BrokenImage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Không tải được hình minh họa",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 320.dp),
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(StudyAiTokens.PillRadius),
+                        color = Color(0xB80F172A),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ZoomIn,
+                                contentDescription = "Phóng to",
+                                tint = Color.White,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "Phóng to",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+
+                if (caption.isNotBlank()) {
+                    Surface(
+                        color = semantics.tealSoft.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = caption,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                color = semantics.tealText,
+                                fontStyle = FontStyle.Italic,
+                            ),
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomableImageDialog(
+    imageUrl: String,
+    caption: String,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { StudyAiSlideImageLoader.get(context) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF20B1120))
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1.2f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.25f
+                            }
+                        },
+                    )
+                }
+                .pointerInput(Unit) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val nextScale = (scale * zoom).coerceIn(1f, 4.5f)
+                        scale = nextScale
+                        offset = if (nextScale > 1.01f) {
+                            Offset(
+                                x = offset.x + pan.x,
+                                y = offset.y + pan.y,
+                            )
+                        } else {
+                            Offset.Zero
+                        }
+                    }
+                },
+        ) {
+            SubcomposeAsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(imageUrl)
+                    .crossfade(true)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = caption.ifBlank { "Hình minh họa phóng to" },
+                contentScale = ContentScale.Fit,
+                loading = {
+                    CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp)
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+                    .graphicsLayer(
+                        scaleX = scale,
+                        scaleY = scale,
+                        translationX = offset.x,
+                        translationY = offset.y,
+                    ),
+            )
+
+            Surface(
+                onClick = onDismiss,
+                shape = CircleShape,
+                color = Color(0x991E293B),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .size(42.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Đóng",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+
+            if (caption.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xCC0F172A),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                ) {
+                    Text(
+                        text = caption,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SlideTableCard(
+    rows: List<List<String>>,
+    modifier: Modifier = Modifier,
+) {
+    val semantics = StudyAiExtras.colors
+    val header = rows.first()
+    val bodyRows = rows.drop(1)
+    val colWidths = remember(rows) {
+        val colCount = header.size
+        List(colCount) { cIdx ->
+            val maxChars = rows.maxOfOrNull { r -> r.getOrNull(cIdx)?.length ?: 0 } ?: 8
+            (maxChars * 7.5f + 24f).coerceIn(92f, 232f).dp
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(semantics.primarySoft.copy(alpha = 0.6f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.TableChart,
+                    contentDescription = null,
+                    tint = semantics.primaryText,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = "BẢNG DỮ LIỆU • ${bodyRows.size} hàng × ${header.size} cột",
+                    style = StudyAiTimestampTextStyle,
+                    color = semantics.primaryText,
+                )
+            }
+
+            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .background(semantics.primarySoft.copy(alpha = 0.35f))
+                            .height(IntrinsicSize.Min),
+                    ) {
+                        header.forEachIndexed { cIdx, cellText ->
+                            Box(
+                                modifier = Modifier
+                                    .width(colWidths[cIdx])
+                                    .fillMaxHeight()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = cellText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = semantics.primaryText,
+                                )
+                            }
+                            if (cIdx < header.lastIndex) {
+                                VerticalDivider(
+                                    thickness = 1.dp,
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
+                                )
+                            }
+                        }
+                    }
+
+                    bodyRows.forEachIndexed { rIdx, rowCells ->
+                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
+                        val rowBg = if (rIdx % 2 == 1) {
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                        } else {
+                            Color.Transparent
+                        }
+                        Row(
+                            modifier = Modifier
+                                .background(rowBg)
+                                .height(IntrinsicSize.Min),
+                        ) {
+                            rowCells.forEachIndexed { cIdx, cellText ->
+                                Box(
+                                    modifier = Modifier
+                                        .width(colWidths[cIdx])
+                                        .fillMaxHeight()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.CenterStart,
+                                ) {
+                                    Text(
+                                        text = cellText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                if (cIdx < rowCells.lastIndex) {
+                                    VerticalDivider(
+                                        thickness = 1.dp,
+                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                                    )
+                                }
+                            }
                         }
                     }
                 }

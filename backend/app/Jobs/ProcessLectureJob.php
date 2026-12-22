@@ -11,6 +11,8 @@ use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Throwable;
 
 class ProcessLectureJob implements ShouldQueue
@@ -62,10 +64,60 @@ class ProcessLectureJob implements ShouldQueue
         return 1;
     }
 
+    private function isMarkdownTableText(string $s): bool
+    {
+        $trimmed = trim($s);
+        if (!str_contains($trimmed, "\n") || !str_starts_with($trimmed, '|')) {
+            return false;
+        }
+        $lines = array_values(array_filter(array_map('trim', preg_split('/\r?\n/', $trimmed)), fn ($ln) => $ln !== ''));
+        if (count($lines) < 2) {
+            return false;
+        }
+        foreach ($lines as $ln) {
+            if (!str_starts_with($ln, '|')) {
+                return false;
+            }
+        }
+        return (bool) preg_match('/^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/', $lines[1]);
+    }
+
+    private function splitRawSlideTextPreservingTables(string $rawText): array
+    {
+        $rawLines = array_values(array_filter(array_map('trim', preg_split('/\r?\n/', $rawText)), fn ($ln) => $ln !== ''));
+        $blocks = [];
+        $count = count($rawLines);
+        $i = 0;
+        while ($i < $count) {
+            if (str_starts_with($rawLines[$i], '|')) {
+                $pipeGroup = [];
+                $j = $i;
+                while ($j < $count && str_starts_with($rawLines[$j], '|')) {
+                    $pipeGroup[] = $rawLines[$j];
+                    $j++;
+                }
+                if (count($pipeGroup) >= 2 && preg_match('/^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/', $pipeGroup[1])) {
+                    $blocks[] = implode("\n", $pipeGroup);
+                    $i = $j;
+                    continue;
+                }
+            }
+            $blocks[] = $rawLines[$i];
+            $i++;
+        }
+        return $blocks;
+    }
+
     private function classifySlideBlockKind(string $text, int $blockIndex): string
     {
         $s = trim($text);
-        if ($s === '' || str_starts_with($s, '[Hình minh họa]')) {
+        if ($s === '') {
+            return 'bullet';
+        }
+        if ($this->isMarkdownTableText($s)) {
+            return 'table';
+        }
+        if (str_starts_with($s, '[Hình minh họa]')) {
             return 'bullet';
         }
         $hasUrl = (bool) preg_match('/https?:\/\/\S+|www\.\S+/i', $s);
@@ -203,7 +255,9 @@ class ProcessLectureJob implements ShouldQueue
                 DB::table('block_concept_highlights')->where('lecture_id', $this->lectureId)->delete();
                 DB::table('inline_block_notes')->where('lecture_id', $this->lectureId)->delete();
                 DB::table('lecture_slide_blocks')->where('lecture_id', $this->lectureId)->delete();
+                Storage::disk('public')->deleteDirectory("slide_images/{$this->lectureId}");
 
+                $hasImageCol = Schema::hasColumn('lecture_slide_blocks', 'image_url');
                 $slideBlocksMap = [];
 
                 foreach ($slides as $idx => $s) {
@@ -211,31 +265,88 @@ class ProcessLectureJob implements ShouldQueue
                     $rawText = (string) ($s['extracted_text'] ?? $s['raw_text'] ?? '');
                     $cleanedBullets = $s['cleaned_slide_bullets'] ?? [];
                     if (empty($cleanedBullets) && !empty($rawText)) {
-                        $cleanedBullets = array_filter(array_map('trim', explode("\n", $rawText)));
+                        $cleanedBullets = $this->splitRawSlideTextPreservingTables($rawText);
                     }
 
                     $blockIndex = 1;
                     $slideBlocksMap[$slideNumber] = [];
+                    $captionBlockIds = [];
                     foreach ($cleanedBullets as $bText) {
+                        $bTextStr = (string) $bText;
                         $blockId = "slide_{$slideNumber}_b{$blockIndex}";
-                        $normBText = mb_strtolower(trim((string) $bText));
+                        $normBText = mb_strtolower(trim($bTextStr));
                         $wasConfused = isset($confusedByPageText["{$slideNumber}_{$normBText}"])
                             || isset($confusedByPageIdx["{$slideNumber}_{$blockIndex}"]);
 
-                        DB::table('lecture_slide_blocks')->insert([
+                        $rowData = [
                             'lecture_id' => $this->lectureId,
                             'slide_page' => $slideNumber,
                             'block_index' => $blockIndex,
                             'block_id' => $blockId,
-                            'kind' => $this->classifySlideBlockKind((string) $bText, $blockIndex),
-                            'original_slide_text' => (string) $bText,
+                            'kind' => $this->classifySlideBlockKind($bTextStr, $blockIndex),
+                            'original_slide_text' => $bTextStr,
                             'is_confused' => $wasConfused,
                             'last_spoken_sec' => null,
                             'created_at' => now(),
                             'updated_at' => now(),
-                        ]);
+                        ];
+                        if ($hasImageCol) {
+                            $rowData['image_url'] = null;
+                        }
+                        DB::table('lecture_slide_blocks')->insert($rowData);
+                        if (str_starts_with(trim($bTextStr), '[Hình minh họa]')) {
+                            $captionBlockIds[] = $blockId;
+                        }
                         $slideBlocksMap[$slideNumber][] = $blockId;
                         $blockIndex++;
+                    }
+
+                    // Lưu ảnh gốc đã nén JPEG từ slide vào storage/app/public/slide_images/{lectureId}/
+                    $slideImages = is_array($s['images'] ?? null) ? $s['images'] : [];
+                    foreach ($slideImages as $imgIdx => $imgObj) {
+                        $b64 = (string) ($imgObj['jpeg_b64'] ?? '');
+                        if ($b64 === '') {
+                            continue;
+                        }
+                        $bin = base64_decode($b64, true);
+                        if ($bin === false || $bin === '') {
+                            continue;
+                        }
+                        $seq = $imgIdx + 1;
+                        $storageRel = "slide_images/{$this->lectureId}/p{$slideNumber}_img{$seq}.jpg";
+                        Storage::disk('public')->put($storageRel, $bin);
+                        $publicRelUrl = "storage/{$storageRel}";
+
+                        if ($hasImageCol) {
+                            if (!empty($captionBlockIds)) {
+                                $capBlockId = array_shift($captionBlockIds);
+                                DB::table('lecture_slide_blocks')
+                                    ->where('lecture_id', $this->lectureId)
+                                    ->where('block_id', $capBlockId)
+                                    ->update([
+                                        'image_url' => $publicRelUrl,
+                                        'kind' => 'image',
+                                        'updated_at' => now(),
+                                    ]);
+                            } else {
+                                $imgBlockId = "slide_{$slideNumber}_b{$blockIndex}";
+                                DB::table('lecture_slide_blocks')->insert([
+                                    'lecture_id' => $this->lectureId,
+                                    'slide_page' => $slideNumber,
+                                    'block_index' => $blockIndex,
+                                    'block_id' => $imgBlockId,
+                                    'kind' => 'image',
+                                    'original_slide_text' => '',
+                                    'image_url' => $publicRelUrl,
+                                    'is_confused' => isset($confusedByPageIdx["{$slideNumber}_{$blockIndex}"]),
+                                    'last_spoken_sec' => null,
+                                    'created_at' => now(),
+                                    'updated_at' => now(),
+                                ]);
+                                $slideBlocksMap[$slideNumber][] = $imgBlockId;
+                                $blockIndex++;
+                            }
+                        }
                     }
 
                     $notes = $s['notes'] ?? [];

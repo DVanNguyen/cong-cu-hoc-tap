@@ -71,6 +71,7 @@ data class SlideDocumentBlockDto(
     val blockId: String,
     val kind: String = "bullet",
     val originalSlideText: String,
+    val imageUrl: String? = null,
     val isCurrentlySpoken: Boolean = false,
     val isMarkedConfused: Boolean = false,
     val inlineNotes: List<InlineLecturerNoteDto> = emptyList(),

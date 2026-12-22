@@ -180,6 +180,63 @@ object ApiClient {
         .writeTimeout(900, TimeUnit.SECONDS)
         .build()
 
+    val imageOkHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val original = chain.request()
+                val targetBase = baseUrl.toHttpUrlOrNull()
+                val rewrittenUrl = if (targetBase != null && (
+                        original.url.host.equals("localhost", ignoreCase = true) ||
+                            original.url.host.equals("127.0.0.1", ignoreCase = true) ||
+                            original.url.host == targetBase.host ||
+                            original.url.host.endsWith(".ngrok-free.dev", ignoreCase = true) ||
+                            original.url.host.endsWith(".ngrok.io", ignoreCase = true) ||
+                            original.url.host.endsWith(".ngrok-free.app", ignoreCase = true)
+                        )
+                ) {
+                    original.url.newBuilder()
+                        .scheme(targetBase.scheme)
+                        .host(targetBase.host)
+                        .port(targetBase.port)
+                        .build()
+                } else {
+                    original.url
+                }
+                val request = original.newBuilder()
+                    .url(rewrittenUrl)
+                    .addHeader("Accept", "image/*,*/*;q=0.8")
+                    .addHeader("ngrok-skip-browser-warning", "true")
+                    .addHeader("User-Agent", "StudyAiAndroid/1.0")
+                    .build()
+                chain.proceed(request)
+            }
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .build()
+    }
+
+    fun resolveMediaUrl(rawPath: String?): String? {
+        val trimmed = rawPath?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val targetBase = baseUrl.toHttpUrlOrNull()
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed
+            return if (targetBase != null) {
+                parsed.newBuilder()
+                    .scheme(targetBase.scheme)
+                    .host(targetBase.host)
+                    .port(targetBase.port)
+                    .build()
+                    .toString()
+            } else {
+                trimmed
+            }
+        }
+        return "${baseUrl.trimEnd('/')}/${trimmed.trimStart('/')}"
+    }
+
     val apiService: StudyAiApiService by lazy {
         Retrofit.Builder()
             .baseUrl(DEFAULT_BASE_URL)

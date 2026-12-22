@@ -23,7 +23,7 @@ class SlideBlock(BaseModel):
     block_id: str          # VD: "s3_b2" (Slide 3, Block 2)
     slide_page: int        # Số trang slide (1-indexed)
     block_index: int       # Thứ tự ý trong trang slide
-    kind: str = "bullet"   # "heading" | "bullet" | "formula" | "code"
+    kind: str = "bullet"   # "heading" | "bullet" | "formula" | "code" | "table" | "image"
     text: str              # Nội dung gốc lấy từ slide
 
 
@@ -149,9 +149,24 @@ def is_strict_formula_line(clean: str) -> bool:
     return False
 
 
+_MD_TABLE_SEP_LINE_RE = re.compile(r"^\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$")
+
+
+def is_markdown_table_block(text: str) -> bool:
+    s = (text or "").strip()
+    if "\n" not in s or not s.startswith("|"):
+        return False
+    rows = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if len(rows) < 2:
+        return False
+    return all(ln.startswith("|") for ln in rows) and bool(_MD_TABLE_SEP_LINE_RE.match(rows[1]))
+
+
 def classify_slide_line_kind(clean: str, is_first_line: bool = False) -> str:
-    """Phân loại chính xác 1 block slide: 'code' | 'formula' | 'heading' | 'bullet'."""
+    """Phân loại chính xác 1 block slide: 'table' | 'code' | 'formula' | 'heading' | 'bullet'."""
     s = (clean or "").strip()
+    if "\n" in s and is_markdown_table_block(s):
+        return "table"
     if is_strict_code_line(s):
         return "code"
     if is_strict_formula_line(s) and not (is_first_line and len(s) < 60 and "=" not in s):
@@ -162,23 +177,49 @@ def classify_slide_line_kind(clean: str, is_first_line: bool = False) -> str:
 
 
 def split_slide_into_blocks(slide_page: int, slide_raw_text: str) -> List[SlideBlock]:
-    """Tách nội dung thô của 1 trang slide / phần tài liệu Word thành các khối (heading, bullet, formula, code)."""
+    """Tách nội dung thô của 1 trang slide / phần tài liệu Word thành các khối (heading, bullet, formula, code, table)."""
     blocks: List[SlideBlock] = []
-    lines = [ln.strip() for ln in slide_raw_text.splitlines() if ln.strip()]
-    for idx, line in enumerate(lines, start=1):
+    raw_lines = [ln.strip() for ln in slide_raw_text.splitlines() if ln.strip()]
+    i = 0
+    block_idx = 1
+    total = len(raw_lines)
+    while i < total:
+        line = raw_lines[i]
+        if line.startswith("|"):
+            j = i
+            pipe_group: List[str] = []
+            while j < total and raw_lines[j].startswith("|"):
+                pipe_group.append(raw_lines[j])
+                j += 1
+            if len(pipe_group) >= 2 and _MD_TABLE_SEP_LINE_RE.match(pipe_group[1]):
+                blocks.append(
+                    SlideBlock(
+                        block_id=f"s{slide_page}_b{block_idx}",
+                        slide_page=slide_page,
+                        block_index=block_idx,
+                        kind="table",
+                        text="\n".join(pipe_group),
+                    )
+                )
+                block_idx += 1
+                i = j
+                continue
+
         clean = re.sub(r"^[•\-\*\u2022\u25cf\s]+", "", line).strip()
+        i += 1
         if not clean:
             continue
-        kind = classify_slide_line_kind(clean, is_first_line=(idx == 1))
+        kind = classify_slide_line_kind(clean, is_first_line=(block_idx == 1))
         blocks.append(
             SlideBlock(
-                block_id=f"s{slide_page}_b{idx}",
+                block_id=f"s{slide_page}_b{block_idx}",
                 slide_page=slide_page,
-                block_index=idx,
+                block_index=block_idx,
                 kind=kind,
                 text=clean,
             )
         )
+        block_idx += 1
     return blocks
 
 

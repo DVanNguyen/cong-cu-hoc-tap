@@ -70,6 +70,9 @@ dependencies {
     implementation("androidx.media3:media3-common:1.4.1")
     implementation("androidx.media3:media3-datasource:1.4.1")
 
+    // Coil Compose cho hiển thị ảnh minh họa gốc từ slide (hỗ trợ OkHttp interceptor qua Ngrok)
+    implementation("io.coil-kt:coil-compose:2.7.0")
+
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

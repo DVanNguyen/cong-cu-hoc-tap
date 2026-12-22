@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
+import com.studyai.data.api.ApiClient
 import com.studyai.data.api.StudyAiApiService
 import com.studyai.data.model.*
 import com.studyai.ui.LectureLanguageMode
@@ -503,6 +504,7 @@ class StudyAiViewModel(
                         blockId = b.blockId,
                         kind = b.kind,
                         originalSlideText = b.originalSlideText,
+                        imageUrl = b.imageUrl,
                         isCurrentlySpoken = b.isCurrentlySpoken,
                         isMarkedConfused = b.isMarkedConfused,
                         inlineNotes = b.inlineNotes.map { n ->
@@ -694,10 +696,26 @@ class StudyAiViewModel(
             sb.appendLine()
             page.blocks.forEach { b ->
                 val confused = if (b.isMarkedConfused) " **[Cần xem lại]**" else ""
-                when (b.kind) {
-                    "heading" -> sb.appendLine("### ${b.originalSlideText}$confused")
-                    "formula" -> sb.appendLine("- `${b.originalSlideText}`$confused")
-                    else -> sb.appendLine("- ${b.originalSlideText}$confused")
+                val resolvedImg = ApiClient.resolveMediaUrl(b.imageUrl)
+                when {
+                    !resolvedImg.isNullOrBlank() -> {
+                        sb.appendLine("![Hình minh họa Trang ${page.pageNumber}]($resolvedImg)")
+                        if (b.originalSlideText.isNotBlank()) {
+                            sb.appendLine("*${b.originalSlideText}*$confused")
+                        } else if (confused.isNotBlank()) {
+                            sb.appendLine(confused.trim())
+                        }
+                        sb.appendLine()
+                    }
+                    b.kind == "table" || (b.originalSlideText.contains('\n') && b.originalSlideText.trimStart().startsWith("|")) -> {
+                        sb.appendLine()
+                        sb.appendLine(b.originalSlideText.trim())
+                        if (confused.isNotBlank()) sb.appendLine(confused.trim())
+                        sb.appendLine()
+                    }
+                    b.kind == "heading" && b.originalSlideText.isNotBlank() -> sb.appendLine("### ${b.originalSlideText}$confused")
+                    b.kind == "formula" && b.originalSlideText.isNotBlank() -> sb.appendLine("- `${b.originalSlideText}`$confused")
+                    b.originalSlideText.isNotBlank() -> sb.appendLine("- ${b.originalSlideText}$confused")
                 }
                 b.inlineNotes.forEach { n ->
                     if (n.timestampSec > 0f) sb.appendLine("  > **[${n.timestampLabel}]** ${n.explanationText}")
@@ -1684,6 +1702,7 @@ class StudyAiViewModel(
                     blockId = b.blockId,
                     kind = b.kind,
                     originalSlideText = b.originalSlideText,
+                    imageUrl = b.imageUrl,
                     isCurrentlySpoken = b.isCurrentlySpoken,
                     isMarkedConfused = b.isMarkedConfused,
                     inlineNotes = b.inlineNotes.map { n ->

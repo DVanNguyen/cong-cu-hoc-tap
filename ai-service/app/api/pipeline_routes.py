@@ -109,6 +109,7 @@ def process_lecture_pipeline(req: ProcessLecturePipelineRequest):
                 "cleaned_slide_bullets": synth_res.cleaned_slide_bullets,
                 "notes": [n.model_dump() for n in synth_res.notes],
                 "summary": s_title,
+                "images": s.get("images", []),
             }]
         else:
             batch_results = synthesize_slides_batch(
@@ -134,6 +135,7 @@ def process_lecture_pipeline(req: ProcessLecturePipelineRequest):
                     "cleaned_slide_bullets": synth_res.cleaned_slide_bullets,
                     "notes": [n.model_dump() for n in synth_res.notes],
                     "summary": s_title,
+                    "images": s.get("images", []),
                 })
 
         _send_progress_webhook(req.progress_webhook_url, req.webhook_secret, "saving_results", 95)
@@ -238,6 +240,7 @@ def process_lecture_pipeline(req: ProcessLecturePipelineRequest):
                 "cleaned_slide_bullets": synth_res.cleaned_slide_bullets,
                 "notes": [n.model_dump() for n in synth_res.notes],
                 "summary": s_title,
+                "images": s.get("images", []),
             })
     else:
         batch_input = [
@@ -272,6 +275,7 @@ def process_lecture_pipeline(req: ProcessLecturePipelineRequest):
                 "cleaned_slide_bullets": synth_res.cleaned_slide_bullets,
                 "notes": [n.model_dump() for n in synth_res.notes],
                 "summary": s_title,
+                "images": s.get("images", []),
             })
 
     _send_progress_webhook(req.progress_webhook_url, req.webhook_secret, "saving_results", 95)

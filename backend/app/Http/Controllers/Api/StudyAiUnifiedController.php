@@ -175,7 +175,7 @@ class StudyAiUnifiedController extends Controller
 
         foreach ($byPage as $pageNum => $bList) {
             $firstBlock = $bList->first();
-            $pageTitle = ($firstBlock && $firstBlock->kind === 'heading')
+            $pageTitle = ($firstBlock && $firstBlock->kind === 'heading' && trim((string) $firstBlock->original_slide_text) !== '')
                 ? $firstBlock->original_slide_text
                 : "Trang {$pageNum}";
 
@@ -216,6 +216,7 @@ class StudyAiUnifiedController extends Controller
                     'blockId' => $b->block_id,
                     'kind' => $b->kind,
                     'originalSlideText' => $b->original_slide_text,
+                    'imageUrl' => $b->image_url ?? null,
                     'isCurrentlySpoken' => false,
                     'isMarkedConfused' => (bool) $b->is_confused,
                     'inlineNotes' => $notes,
@@ -396,11 +397,31 @@ class StudyAiUnifiedController extends Controller
             foreach ($pageBlocks as $b) {
                 $confusedTag = $b->is_confused ? ' **[Cần xem lại]**' : '';
                 $text = trim((string) $b->original_slide_text);
-                if ($b->kind === 'heading') {
-                    $lines[] = "### {$text}{$confusedTag}";
+                if (!empty($b->image_url)) {
+                    $imgAbs = url($b->image_url);
+                    $lines[] = "![Hình minh họa Trang {$pageNum}]({$imgAbs})";
+                    if ($text !== '') {
+                        $lines[] = "*{$text}*{$confusedTag}";
+                    } elseif ($confusedTag !== '') {
+                        $lines[] = trim($confusedTag);
+                    }
+                    $lines[] = "";
+                } elseif ($b->kind === 'table' || (str_contains($text, "\n") && str_starts_with($text, '|'))) {
+                    $lines[] = "";
+                    $lines[] = $text;
+                    if ($confusedTag !== '') {
+                        $lines[] = trim($confusedTag);
+                    }
+                    $lines[] = "";
+                } elseif ($b->kind === 'heading') {
+                    if ($text !== '') {
+                        $lines[] = "### {$text}{$confusedTag}";
+                    }
                 } elseif ($b->kind === 'formula') {
-                    $lines[] = "- `{$text}`{$confusedTag}";
-                } else {
+                    if ($text !== '') {
+                        $lines[] = "- `{$text}`{$confusedTag}";
+                    }
+                } elseif ($text !== '') {
                     $lines[] = "- {$text}{$confusedTag}";
                 }
 
@@ -781,10 +802,14 @@ class StudyAiUnifiedController extends Controller
 
         $blocks = [];
         foreach ($blocksRows as $b) {
+            $bText = trim((string) $b->original_slide_text);
+            if ($bText === '' || $b->kind === 'table' || $b->kind === 'image') {
+                continue;
+            }
             $blocks[] = [
                 'slide_page' => (int) $b->slide_page,
                 'kind' => (string) $b->kind,
-                'text' => (string) $b->original_slide_text,
+                'text' => $bText,
             ];
         }
 

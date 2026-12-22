@@ -128,7 +128,13 @@ def synthesize_slide_notes(
 
     # Nếu slide không có lời giảng tương ứng, không cần gọi LLM (tránh tốn quota và tránh ảo giác)
     if not full_transcript_raw.strip():
-        cleaned_bullets = [line.strip("-•* ").strip() for line in slide_text.split("\n") if len(line.strip("-•* ").strip()) > 3][:6]
+        from app.modules.lecture_notes.inline_block_aligner import split_slide_into_blocks
+        raw_blocks = split_slide_into_blocks(slide_number, slide_text)
+        cleaned_bullets = (
+            [b.text for b in raw_blocks]
+            if raw_blocks
+            else ([slide_text.strip()] if slide_text.strip() else [f"Trang {slide_number}"])
+        )
         return SlideSynthesisResult(
             slide_number=slide_number,
             cleaned_slide_bullets=cleaned_bullets,
@@ -200,7 +206,11 @@ Hãy trích xuất và tổng hợp vở ghi chép thông minh theo đúng quy t
 
     except Exception as e:
         logger.error(f"Lỗi khi gọi LLM sinh note cho slide {slide_number}: {e}")
-        cleaned_bullets = [line.strip() for line in slide_text.split("\n") if line.strip() and len(line.strip()) > 3][:6]
+        cleaned_bullets = (
+            [b.text for b in raw_blocks]
+            if raw_blocks
+            else ([slide_text.strip()] if slide_text.strip() else [f"Trang {slide_number}"])
+        )
         return SlideSynthesisResult(
             slide_number=slide_number,
             cleaned_slide_bullets=cleaned_bullets,
@@ -528,7 +538,7 @@ def synthesize_slides_batch(
         cleaned_bullets = (
             [b.text for b in raw_blocks]
             if raw_blocks
-            else ([line.strip("-•* ").strip() for line in s_text.splitlines() if len(line.strip("-•* ").strip()) > 3][:6] or [f"Trang {s_num}"])
+            else ([s_text] if s_text else [f"Trang {s_num}"])
         )
 
         if document_only:
