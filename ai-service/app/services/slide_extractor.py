@@ -799,6 +799,47 @@ def _build_slide_dict(
     }
 
 
+def _extract_pdf_table_rows_via_clip(page: Any, tab: Any) -> List[List[str]]:
+    """
+    Trích xuất text từng ô bảng PDF bằng `page.get_text("text", clip=cell_rect)` thay vì `tab.extract()`.
+    Lý do: `tab.extract()` của PyMuPDF sắp xếp lại ký tự theo y0 ở mức glyph, khiến chữ tiếng Việt có dấu
+    (VD: "Ưu điểm", "Mạng P2P...") bị lệch baseline nhẹ và bị xáo trộn ký tự ("ể Ư đi u m").
+    """
+    rows_attr = getattr(tab, "rows", None)
+    if not rows_attr:
+        try:
+            return tab.extract() or []
+        except Exception:
+            return []
+
+    seen_cell_keys: set[Tuple[float, float, float, float]] = set()
+    extracted_rows: List[List[str]] = []
+    for row in rows_attr:
+        row_cells: List[str] = []
+        for cell_bb in getattr(row, "cells", []) or []:
+            if cell_bb is None or len(cell_bb) != 4:
+                row_cells.append("")
+                continue
+            key = (
+                round(float(cell_bb[0]), 2),
+                round(float(cell_bb[1]), 2),
+                round(float(cell_bb[2]), 2),
+                round(float(cell_bb[3]), 2),
+            )
+            if key in seen_cell_keys:
+                row_cells.append("")
+                continue
+            seen_cell_keys.add(key)
+            rect = fitz.Rect(cell_bb)
+            if rect.is_empty or rect.width < 1.0 or rect.height < 1.0:
+                row_cells.append("")
+                continue
+            cell_txt = page.get_text("text", clip=rect) or ""
+            row_cells.append(cell_txt)
+        extracted_rows.append(row_cells)
+    return extracted_rows
+
+
 def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Dict[str, Any]]:
     """
     Đọc file PDF (từ đường dẫn hoặc bytes):
@@ -842,7 +883,8 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
             tbl_finder = page.find_tables()
             for tab in (tbl_finder.tables if tbl_finder is not None else []):
                 try:
-                    md_tbl = _format_2d_rows_as_markdown_table(tab.extract())
+                    raw_tbl_rows = _extract_pdf_table_rows_via_clip(page, tab)
+                    md_tbl = _format_2d_rows_as_markdown_table(raw_tbl_rows)
                     if md_tbl and tab.bbox and len(tab.bbox) == 4:
                         tx0, ty0, tx1, ty1 = (float(v) for v in tab.bbox)
                         table_bboxes.append((tx0 - 4.0, ty0 - 4.0, tx1 + 4.0, ty1 + 4.0))

@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -1687,13 +1688,6 @@ private fun SlideTableCard(
     val semantics = StudyAiExtras.colors
     val header = rows.first()
     val bodyRows = rows.drop(1)
-    val colWidths = remember(rows) {
-        val colCount = header.size
-        List(colCount) { cIdx ->
-            val maxChars = rows.maxOfOrNull { r -> r.getOrNull(cIdx)?.length ?: 0 } ?: 8
-            (maxChars * 7.5f + 24f).coerceIn(92f, 232f).dp
-        }
-    }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1701,78 +1695,72 @@ private fun SlideTableCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(semantics.primarySoft.copy(alpha = 0.6f))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.TableChart,
-                    contentDescription = null,
-                    tint = semantics.primaryText,
-                    modifier = Modifier.size(13.dp),
-                )
-                Text(
-                    text = "BẢNG DỮ LIỆU • ${bodyRows.size} hàng × ${header.size} cột",
-                    style = StudyAiTimestampTextStyle,
-                    color = semantics.primaryText,
-                )
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-            ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .background(semantics.primarySoft.copy(alpha = 0.35f))
-                            .height(IntrinsicSize.Min),
-                    ) {
-                        header.forEachIndexed { cIdx, cellText ->
-                            Box(
-                                modifier = Modifier
-                                    .width(colWidths[cIdx])
-                                    .fillMaxHeight()
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.CenterStart,
-                            ) {
-                                Text(
-                                    text = cellText,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = semantics.primaryText,
-                                )
-                            }
-                            if (cIdx < header.lastIndex) {
-                                VerticalDivider(
-                                    thickness = 1.dp,
-                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
-                                )
-                            }
-                        }
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val colCount = header.size.coerceAtLeast(1)
+            val dividerTotal = (colCount - 1).coerceAtLeast(0).dp
+            val availableWidth = (maxWidth - dividerTotal).coerceAtLeast(200.dp)
+            val colWidths = remember(rows, availableWidth) {
+                if (colCount <= 2) {
+                    val equalW = (availableWidth / colCount).coerceAtLeast(120.dp)
+                    List(colCount) { equalW }
+                } else {
+                    List(colCount) { cIdx ->
+                        val maxChars = rows.maxOfOrNull { r -> r.getOrNull(cIdx)?.length ?: 0 } ?: 8
+                        (maxChars * 7.2f + 24f).coerceIn(96f, 210f).dp
                     }
+                }
+            }
+            val totalTableWidth = colWidths.fold(0.dp) { acc, w -> acc + w } + dividerTotal
+            val needsHorizontalScroll = totalTableWidth > maxWidth + 2.dp
 
-                    bodyRows.forEachIndexed { rIdx, rowCells ->
-                        HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
-                        val rowBg = if (rIdx % 2 == 1) {
-                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
-                        } else {
-                            Color.Transparent
-                        }
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(semantics.primarySoft.copy(alpha = 0.6f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.TableChart,
+                            contentDescription = null,
+                            tint = semantics.primaryText,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "BẢNG DỮ LIỆU • ${bodyRows.size} hàng × ${header.size} cột",
+                            style = StudyAiTimestampTextStyle,
+                            color = semantics.primaryText,
+                        )
+                    }
+                    if (needsHorizontalScroll) {
+                        Text(
+                            text = "Vuốt ngang →",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = semantics.primaryText.copy(alpha = 0.8f),
+                        )
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline)
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
+                    Column {
                         Row(
                             modifier = Modifier
-                                .background(rowBg)
+                                .background(semantics.primarySoft.copy(alpha = 0.35f))
                                 .height(IntrinsicSize.Min),
                         ) {
-                            rowCells.forEachIndexed { cIdx, cellText ->
+                            header.forEachIndexed { cIdx, cellText ->
                                 Box(
                                     modifier = Modifier
                                         .width(colWidths[cIdx])
@@ -1782,15 +1770,52 @@ private fun SlideTableCard(
                                 ) {
                                     Text(
                                         text = cellText,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = semantics.primaryText,
                                     )
                                 }
-                                if (cIdx < rowCells.lastIndex) {
+                                if (cIdx < header.lastIndex) {
                                     VerticalDivider(
                                         thickness = 1.dp,
-                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.7f),
                                     )
+                                }
+                            }
+                        }
+
+                        bodyRows.forEachIndexed { rIdx, rowCells ->
+                            HorizontalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
+                            val rowBg = if (rIdx % 2 == 1) {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                            } else {
+                                Color.Transparent
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .background(rowBg)
+                                    .height(IntrinsicSize.Min),
+                            ) {
+                                rowCells.forEachIndexed { cIdx, cellText ->
+                                    Box(
+                                        modifier = Modifier
+                                            .width(colWidths[cIdx])
+                                            .fillMaxHeight()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        Text(
+                                            text = cellText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    if (cIdx < rowCells.lastIndex) {
+                                        VerticalDivider(
+                                            thickness = 1.dp,
+                                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f),
+                                        )
+                                    }
                                 }
                             }
                         }
