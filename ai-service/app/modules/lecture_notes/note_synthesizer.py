@@ -443,6 +443,249 @@ Hãy biên tập vở tự học 3 lớp (core_explanation, worked_example, exam
         )
 
 
+class BatchSlideSynthesisResponse(BaseModel):
+    slides: List[SlideSynthesisResult] = Field(
+        description="Danh sách kết quả tổng hợp ghi chú tương ứng với từng slide_number trong batch đầu vào"
+    )
+
+
+def _build_grounded_fallback_notes(
+    slide_number: int,
+    slide_text: str,
+    cleaned_bullets: List[str],
+    transcript_segments: List[dict],
+    document_only: bool,
+) -> List[StructuredNoteBlock]:
+    """Khi LLM tạm thời quá tải hoặc hết quota, sinh ghi chú bám sát transcript/tài liệu gốc thay vì để trống."""
+    fallback_notes: List[StructuredNoteBlock] = []
+    if not document_only and transcript_segments:
+        valid_segs = [s for s in transcript_segments if (s.get("text") or "").strip()]
+        # Ưu tiên các đoạn có độ dài vừa phải, giàu nội dung (tối đa 3 ý/slide)
+        picked = sorted(valid_segs, key=lambda x: len((x.get("text") or "").strip()), reverse=True)[:3]
+        picked.sort(key=lambda x: float(x.get("start_sec", x.get("start_time_sec", 0.0))))
+        for idx, seg in enumerate(picked, start=1):
+            txt = " ".join((seg.get("text") or "").split()).strip()
+            st = float(seg.get("start_sec", seg.get("start_time_sec", 0.0)))
+            en = float(seg.get("end_sec", seg.get("end_time_sec", st)))
+            if len(txt) < 12:
+                continue
+            words = txt.split()
+            headline = " ".join(words[:7]) + ("..." if len(words) > 7 else "")
+            fallback_notes.append(
+                StructuredNoteBlock(
+                    target_block_id=None,
+                    category="core_explanation",
+                    headline=headline[:80],
+                    content=txt[:420],
+                    evidence_quote=txt[:220],
+                    start_time_sec=round(st, 2),
+                    end_time_sec=round(max(en, st), 2),
+                )
+            )
+    elif document_only and cleaned_bullets:
+        anchor = cleaned_bullets[min(1, len(cleaned_bullets) - 1)]
+        target_id = f"slide_{slide_number}_b{2 if len(cleaned_bullets) > 1 else 1}"
+        fallback_notes.append(
+            StructuredNoteBlock(
+                target_block_id=target_id,
+                category="core_explanation",
+                headline="Ý trọng tâm cần nắm vững",
+                content=f"Hãy nắm rõ định nghĩa, điều kiện áp dụng và mối liên hệ giữa \"{anchor[:120]}\" với các ví dụ bài tập liên quan trong tài liệu.",
+                evidence_quote=anchor[:140],
+                start_time_sec=0.0,
+                end_time_sec=0.0,
+            )
+        )
+    if fallback_notes:
+        assign_target_blocks(slide_number, cleaned_bullets, fallback_notes, trust_llm_ids=False)
+    return fallback_notes
+
+
+def synthesize_slides_batch(
+    slide_items: List[dict],
+    course_title: str = "",
+    confused_timestamps_sec: Optional[List[float]] = None,
+    document_only: bool = False,
+    chunk_size: int = 8,
+) -> dict[int, SlideSynthesisResult]:
+    """
+    Gom tối đa `chunk_size` slide (mặc định 8) vào 1 lần gọi Gemini LLM để giảm mạnh số request
+    (40 slide chỉ cần 5 request thay vì 40 -> không vướng trần 15 RPM Free Tier, nhanh hơn 5-8x),
+    vẫn giữ nguyên cổng kiểm chứng evidence_quote chống ảo giác và gán target_block_id chuẩn.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from app.modules.lecture_notes.inline_block_aligner import split_slide_into_blocks
+
+    results_map: dict[int, SlideSynthesisResult] = {}
+    active_items: List[dict] = []
+    confused_list = [float(t) for t in (confused_timestamps_sec or []) if t is not None]
+
+    for item in slide_items:
+        s_num = int(item["slide_number"])
+        s_text = (item.get("raw_text") or "").strip()
+        segs = item.get("transcript_segments") or []
+        raw_blocks = split_slide_into_blocks(s_num, s_text)
+        cleaned_bullets = (
+            [b.text for b in raw_blocks]
+            if raw_blocks
+            else ([line.strip("-•* ").strip() for line in s_text.splitlines() if len(line.strip("-•* ").strip()) > 3][:6] or [f"Trang {s_num}"])
+        )
+
+        if document_only:
+            if not s_text or len(s_text) < 20:
+                results_map[s_num] = SlideSynthesisResult(
+                    slide_number=s_num,
+                    cleaned_slide_bullets=cleaned_bullets,
+                    notes=[],
+                )
+                continue
+            active_items.append({
+                "slide_number": s_num,
+                "slide_text": s_text,
+                "raw_blocks": raw_blocks,
+                "cleaned_bullets": cleaned_bullets,
+                "transcript_segments": [],
+                "transcript_str": "",
+                "transcript_raw": "",
+                "confused_ts": [],
+            })
+        else:
+            t_lines: List[str] = []
+            t_raw_parts: List[str] = []
+            matched_ts: List[float] = []
+            for seg in segs:
+                txt = (seg.get("text") or "").strip()
+                if not txt:
+                    continue
+                st = round(float(seg.get("start_sec", seg.get("start_time_sec", 0.0))), 1)
+                en = round(float(seg.get("end_sec", seg.get("end_time_sec", st))), 1)
+                is_near = any((st - 15.0) <= ts <= (en + 15.0) for ts in confused_list)
+                if is_near:
+                    for ts in confused_list:
+                        if (st - 15.0) <= ts <= (en + 15.0) and round(ts, 1) not in matched_ts:
+                            matched_ts.append(round(ts, 1))
+                    t_lines.append(f"[{st}s - {en}s] [SINH VIÊN GHIM CHƯA HIỂU]: {txt}")
+                else:
+                    t_lines.append(f"[{st}s - {en}s]: {txt}")
+                t_raw_parts.append(txt)
+
+            full_raw = " ".join(t_raw_parts).strip()
+            if not full_raw:
+                results_map[s_num] = SlideSynthesisResult(
+                    slide_number=s_num,
+                    cleaned_slide_bullets=cleaned_bullets,
+                    notes=[],
+                )
+                continue
+            active_items.append({
+                "slide_number": s_num,
+                "slide_text": s_text,
+                "raw_blocks": raw_blocks,
+                "cleaned_bullets": cleaned_bullets,
+                "transcript_segments": segs,
+                "transcript_str": "\n".join(t_lines)[:2600],
+                "transcript_raw": full_raw,
+                "confused_ts": matched_ts,
+            })
+
+    if not active_items:
+        return results_map
+
+    batches = [active_items[i : i + max(1, chunk_size)] for i in range(0, len(active_items), max(1, chunk_size))]
+    sys_inst = (DOC_ONLY_SYSTEM_INSTRUCTION if document_only else SYSTEM_INSTRUCTION) + (
+        "\n[CHẾ ĐỘ BATCH]: Trả về JSON gồm danh sách `slides`, MỖI PHẦN TỬ ứng chính xác với một `slide_number` trong đầu vào."
+    )
+
+    def _run_batch(batch: List[dict]) -> dict[int, SlideSynthesisResult]:
+        out: dict[int, SlideSynthesisResult] = {}
+        sections: List[str] = []
+        for it in batch:
+            s_num = it["slide_number"]
+            blk_lines = [f"  - slide_{s_num}_b{b.block_index} ({b.kind}): {b.text}" for b in it["raw_blocks"]]
+            blk_str = "\n".join(blk_lines) if blk_lines else f"  - slide_{s_num}_b1 (heading): {it['slide_text'][:120]}"
+            if document_only:
+                sections.append(
+                    f"=== SLIDE {s_num} ===\n"
+                    f"[NỘI DUNG GỐC]:\n{it['slide_text'][:1400]}\n"
+                    f"[BLOCKS]:\n{blk_str}"
+                )
+            else:
+                conf_hint = (
+                    f"\n[ƯU TIÊN CHƯA HIỂU quanh mốc: {', '.join(f'{t:.1f}s' for t in it['confused_ts'][:6])}]"
+                    if it["confused_ts"]
+                    else ""
+                )
+                sections.append(
+                    f"=== SLIDE {s_num} ===\n"
+                    f"[NỘI DUNG GỐC]:\n{it['slide_text'][:1000]}\n"
+                    f"[BLOCKS]:\n{blk_str}\n"
+                    f"[LỜI GIẢNG]:\n{it['transcript_str']}{conf_hint}"
+                )
+
+        prompt = (
+            f"Môn học: {course_title or 'Đại học'}\n"
+            f"Hãy tổng hợp ghi chú 3 tầng cho TẤT CẢ {len(batch)} slide bên dưới. "
+            f"Giữ đúng `slide_number` và chọn `target_block_id` trong đúng danh sách `[BLOCKS]` của slide đó.\n\n"
+            + "\n\n".join(sections)
+        )
+
+        llm_by_page: dict[int, SlideSynthesisResult] = {}
+        try:
+            llm = get_llm_client()
+            resp = llm.generate_structured(prompt, BatchSlideSynthesisResponse, system_instruction=sys_inst)
+            for s_res in resp.slides or []:
+                llm_by_page[int(s_res.slide_number)] = s_res
+        except Exception as e:
+            logger.warning(
+                f"Batch LLM synthesis failed for slides {[x['slide_number'] for x in batch]} ({e}); "
+                "using transcript-grounded fallback notes."
+            )
+
+        for it in batch:
+            s_num = it["slide_number"]
+            cleaned_bullets = it["cleaned_bullets"]
+            s_res = llm_by_page.get(s_num)
+            verified_notes: List[StructuredNoteBlock] = []
+
+            if s_res is not None:
+                for note in s_res.notes or []:
+                    if document_only:
+                        note.start_time_sec = 0.0
+                        note.end_time_sec = 0.0
+                        if note.evidence_quote and verify_evidence_grounding(note.evidence_quote, it["slide_text"], threshold=50.0):
+                            verified_notes.append(note)
+                    else:
+                        if note.evidence_quote and verify_evidence_grounding(note.evidence_quote, it["transcript_raw"], threshold=58.0):
+                            verified_notes.append(note)
+                if verified_notes:
+                    assign_target_blocks(s_num, cleaned_bullets, verified_notes, trust_llm_ids=True)
+
+            if not verified_notes:
+                verified_notes = _build_grounded_fallback_notes(
+                    slide_number=s_num,
+                    slide_text=it["slide_text"],
+                    cleaned_bullets=cleaned_bullets,
+                    transcript_segments=it["transcript_segments"],
+                    document_only=document_only,
+                )
+
+            out[s_num] = SlideSynthesisResult(
+                slide_number=s_num,
+                cleaned_slide_bullets=cleaned_bullets,
+                notes=verified_notes[:4],
+            )
+        return out
+
+    if len(batches) == 1:
+        results_map.update(_run_batch(batches[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(2, len(batches))) as pool:
+            for chunk_out in pool.map(_run_batch, batches):
+                results_map.update(chunk_out)
+
+    return results_map
+
+
 # ==============================================================================
 # 4. CHẤM HIỂU BÀI FEYNMAN VOICE CHECK (TỰ GIẢNG LẠI & VẤN ĐÁP BẰNG GIỌNG NÓI)
 # ==============================================================================
@@ -458,6 +701,10 @@ class FeynmanGapPoint(BaseModel):
     )
     headline: str = Field(description="Tiêu đề lỗ hổng hoặc lỗi hiểu nhầm (4-8 từ)")
     correction: str = Field(description="Lời giải thích chỉnh sửa ngắn gọn, chuẩn xác kèm điều kiện/bước giải bị thiếu")
+    slide_number: Optional[int] = Field(
+        default=None,
+        description="Số trang [Trang N] trong tài liệu gốc liên quan trực tiếp đến lỗ hổng này (nếu xác định được)"
+    )
 
 
 class FeynmanEvaluationResult(BaseModel):
@@ -480,7 +727,7 @@ Nguyên tắc chấm công bằng & thiết thực:
    - 40–64: Nắm được một phần rời rạc, thiếu nhiều ý cốt lõi hoặc có lỗi nhầm lẫn.
    - 0–39: Lạc đề, sai bản chất hoặc giải thích quá sơ sài.
 2. Ghi nhận `correct_points` kèm trích dẫn `student_quote` lấy từ lời sinh viên vừa nói.
-3. Chỉ rõ `gaps_or_misconceptions` (phân loại `missing` nếu bỏ sót điều kiện/bước giải, `misconception` nếu nói sai/nhầm lẫn).
+3. Chỉ rõ `gaps_or_misconceptions` (phân loại `missing` nếu bỏ sót điều kiện/bước giải, `misconception` nếu nói sai/nhầm lẫn) và gắn `slide_number` khớp đúng số `[Trang N]` trong tài liệu gốc nếu nhận diện được.
 4. Đặt đúng 1 câu `socratic_question` sâu sắc, sát đề bài/khái niệm để sinh viên tập trả lời vấn đáp, kèm `socratic_hint_answer`.
 5. Giọng văn tích cực, súc tích, rõ ràng bằng tiếng Việt chuẩn; giữ nguyên ký hiệu toán học/thuật ngữ chuyên ngành.
 """
@@ -550,6 +797,137 @@ Hãy đánh giá theo phương pháp Feynman và trả về JSON đúng schema y
             ],
             socratic_question=f"Nếu thay đổi một điều kiện giả thiết quan trọng trong \"{document_title or 'bài này'}\", kết quả hoặc cách giải sẽ thay đổi thế nào?",
             socratic_hint_answer="Hãy kiểm tra các điều kiện biên, phạm vi áp dụng và thử thay một giá trị đặc biệt để tự chứng minh.",
+        )
+
+
+# ==============================================================================
+# 4B. PHÒNG THI VẤN ĐÁP MÔ PHỎNG NHIỀU VÒNG (MULTI-TURN SOCRATIC ORAL EXAM)
+# ==============================================================================
+class FeynmanOralFollowupResult(BaseModel):
+    answer_score: int = Field(ge=0, le=100, description="Điểm trả lời riêng câu hỏi vấn đáp vòng này (0-100)")
+    updated_mastery_score: int = Field(ge=0, le=100, description="Điểm nắm vững tổng thể sau khi cộng dồn vòng vấn đáp này (0-100)")
+    verdict_badge: str = Field(description="Nhãn ngắn: VD 'Trả lời xuất sắc', 'Đúng hướng, thiếu điều kiện biên', 'Chưa trúng trọng tâm'")
+    lecturer_feedback: str = Field(description="Nhận xét 2-3 câu khách quan như giảng viên hỏi thi vấn đáp / bảo vệ đồ án")
+    model_answer_summary: str = Field(description="Đáp án chuẩn ngắn gọn 2-3 câu cho câu hỏi vừa hỏi")
+    missed_point_headline: Optional[str] = Field(
+        default=None,
+        description="Nếu answer_score < 75, nêu tiêu đề lỗ hổng ngắn 5-10 từ; ngược lại để null"
+    )
+    missed_slide_number: Optional[int] = Field(
+        default=None,
+        description="Số trang [Trang N] liên quan đến missed_point_headline (nếu có)"
+    )
+    resolved_gap_headline: Optional[str] = Field(
+        default=None,
+        description="Nếu câu trả lời này đã khắc phục được ý thiếu/nhầm ở vòng trước, ghi ngắn ý đã khắc phục; ngược lại để null"
+    )
+    next_socratic_question: str = Field(description="1 câu hỏi phản biện sâu hơn / vận dụng thực tế cho vòng tiếp theo")
+    next_socratic_hint: str = Field(description="Gợi ý đáp án 2 câu cho câu hỏi vòng tiếp theo")
+
+
+FEYNMAN_ORAL_FOLLOWUP_INSTRUCTION = """Bạn là giảng viên đại học đang chủ trì phòng thi vấn đáp mô phỏng nhiều vòng (Multi-Turn Oral Exam / Bảo vệ đồ án).
+Đầu vào gồm: tài liệu chuẩn, tóm tắt các vòng trước, CÂU HỎI VẤN ĐÁP vừa đặt ra và bản phiên âm lời sinh viên vừa trả lời.
+
+Nguyên tắc chấm công bằng & sát thực tế:
+1. Chấm `answer_score` (0–100) riêng cho câu trả lời vừa nghe:
+   - 85–100: Trả lời trúng bản chất, giải thích thuyết phục và đủ điều kiện/ví dụ.
+   - 65–84: Đúng hướng chính nhưng còn thiếu điều kiện biên hoặc ví dụ minh họa.
+   - 40–64: Mới chạm bề mặt, thiếu luận điểm cốt lõi hoặc diễn đạt mơ hồ.
+   - 0–39: Lạc đề, sai bản chất hoặc quá sơ sài.
+2. Cập nhật `updated_mastery_score` (0–100) hài hòa giữa điểm tổng trước đó và `answer_score` vòng này.
+3. `lecturer_feedback`: Nhận xét 2–3 câu rõ ràng, thẳng thắn nhưng khích lệ, chỉ ra điểm mạnh/yếu ngay trong câu trả lời vừa rồi.
+4. `model_answer_summary`: Đáp án chuẩn cô đọng 2–3 câu bám sát tài liệu gốc.
+5. Nếu `answer_score < 75`, điền `missed_point_headline` (5–10 từ) và `missed_slide_number` (khớp `[Trang N]` nếu tìm thấy). Nếu `answer_score >= 75`, để `missed_point_headline = null`.
+6. Đặt đúng 1 `next_socratic_question` sâu hơn hoặc mang tính tình huống thực tế (không lặp lại câu hỏi cũ), kèm `next_socratic_hint`.
+7. Trả lời bằng tiếng Việt chuẩn, giữ nguyên thuật ngữ tiếng Anh chuyên ngành.
+"""
+
+
+def evaluate_feynman_followup_turn(
+    document_text: str,
+    current_question: str,
+    student_answer_transcript: str,
+    document_title: str = "",
+    course_title: str = "",
+    turn_number: int = 2,
+    previous_mastery_score: int = 60,
+    previous_turns: Optional[List[dict]] = None,
+) -> FeynmanOralFollowupResult:
+    doc_excerpt = (document_text or "").strip()
+    if len(doc_excerpt) > 6500:
+        doc_excerpt = doc_excerpt[:6500] + "\n..."
+    student_text = (student_answer_transcript or "").strip()
+    q_text = (current_question or "").strip()
+
+    history_lines: List[str] = []
+    for prev in (previous_turns or [])[-3:]:
+        t_no = prev.get("turn_number", "?")
+        pq = str(prev.get("question_asked") or "")[:180]
+        pa = str(prev.get("student_transcript") or "")[:200]
+        ps = prev.get("answer_score", "?")
+        history_lines.append(f"- Vòng {t_no} (điểm {ps}/100): Hỏi=\"{pq}\" | Đáp=\"{pa}\"")
+    history_block = "\n".join(history_lines) if history_lines else "(Chưa có vòng vấn đáp phụ trước đó)"
+
+    prompt = f"""Môn học: {course_title or "Đại học"}
+Tài liệu đối chiếu: {document_title or "Tài liệu học tập"}
+Vòng vấn đáp hiện tại: Vòng {turn_number}
+Điểm tổng thể trước vòng này: {previous_mastery_score}/100
+
+[NỘI DUNG TÀI LIỆU CHUẨN]:
+{doc_excerpt}
+
+[TÓM TẮT CÁC VÒNG TRƯỚC]:
+{history_block}
+
+[CÂU HỎI VẤN ĐÁP VỪA ĐẶT RA]:
+{q_text}
+
+[LỜI TRẢ LỜI BẰNG MIỆNG CỦA SINH VIÊN]:
+{student_text}
+
+Hãy chấm câu trả lời vòng {turn_number}, cập nhật điểm tổng thể, nêu đáp án chuẩn và đặt câu hỏi phản biện cho vòng {turn_number + 1} theo đúng schema JSON.
+"""
+    try:
+        llm = get_llm_client()
+        res = llm.generate_structured(
+            prompt,
+            FeynmanOralFollowupResult,
+            system_instruction=FEYNMAN_ORAL_FOLLOWUP_INSTRUCTION,
+        )
+        res.answer_score = max(0, min(100, int(res.answer_score)))
+        res.updated_mastery_score = max(0, min(100, int(res.updated_mastery_score)))
+        if res.answer_score >= 75:
+            res.missed_point_headline = None
+        return res
+    except Exception as e:
+        logger.error(f"Lỗi evaluate_feynman_followup_turn vòng {turn_number}: {e}")
+        from app.modules.lecture_notes.alignment import compute_token_overlap
+        overlap = compute_token_overlap(student_text, f"{q_text} {doc_excerpt}")
+        ans_score = max(25, min(90, int(round(35 + overlap * 55))))
+        updated_score = int(round(previous_mastery_score * 0.6 + ans_score * 0.4))
+        verdict = (
+            "Trả lời thuyết phục"
+            if ans_score >= 80
+            else ("Đúng hướng, thiếu ý phụ" if ans_score >= 55 else "Chưa trúng trọng tâm")
+        )
+        return FeynmanOralFollowupResult(
+            answer_score=ans_score,
+            updated_mastery_score=max(0, min(100, updated_score)),
+            verdict_badge=verdict,
+            lecturer_feedback=(
+                f"Hệ thống tạm thời chấm nhanh câu trả lời vòng {turn_number} theo mức độ khớp thuật ngữ "
+                f"({int(round(overlap * 100))}%). Bạn đã bám được ý nền tảng của câu hỏi; hãy bổ sung thêm ví dụ và điều kiện áp dụng cụ thể."
+            ),
+            model_answer_summary=(
+                "Câu trả lời chuẩn cần nêu rõ bản chất khái niệm trong tài liệu gốc, điều kiện áp dụng và một hệ quả hoặc ví dụ thực tế minh họa trực tiếp."
+            ),
+            missed_point_headline=(f"Cần củng cố câu hỏi vòng {turn_number}" if ans_score < 75 else None),
+            missed_slide_number=None,
+            resolved_gap_headline=None,
+            next_socratic_question=(
+                f"Nếu triển khai nội dung trong \"{document_title or 'bài này'}\" vào một tình huống thực tế có dữ liệu nhiễu hoặc giới hạn tài nguyên, bạn sẽ điều chỉnh ra sao?"
+            ),
+            next_socratic_hint="Hãy nêu rõ đánh đổi (trade-off) giữa độ chính xác, chi phí tính toán và độ an toàn khi vận hành thực tế.",
         )
 
 

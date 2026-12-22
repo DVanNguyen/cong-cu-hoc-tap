@@ -156,7 +156,9 @@ fun SlideVaultAndCaptureScreen(
     onOpenGeneratedNotes: () -> Unit = {},
     feynmanResult: FeynmanEvalResponseDto? = null,
     isEvaluatingFeynman: Boolean = false,
+    isReplyingFeynmanOral: Boolean = false,
     onEvaluateFeynmanVoice: ((audioUri: Uri, vaultSlideId: Long?, slideUri: Uri?) -> Unit)? = null,
+    onReplyFeynmanOral: ((sessionId: Long, audioUri: Uri) -> Unit)? = null,
     onDismissFeynmanResult: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -840,6 +842,8 @@ fun SlideVaultAndCaptureScreen(
                 feynmanResult?.let { result ->
                     FeynmanEvaluationCard(
                         result = result,
+                        isReplyingOral = isReplyingFeynmanOral,
+                        onReplyOral = onReplyFeynmanOral,
                         onDismiss = { onDismissFeynmanResult?.invoke() },
                     )
                 }
@@ -1079,10 +1083,58 @@ private fun QueueProgressCard(
 @Composable
 private fun FeynmanEvaluationCard(
     result: FeynmanEvalResponseDto,
+    isReplyingOral: Boolean = false,
+    onReplyOral: ((sessionId: Long, audioUri: Uri) -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val semantics = StudyAiExtras.colors
-    var showHint by remember(result) { mutableStateOf(false) }
+    var showHint by remember(result.sessionId, result.turnCount) { mutableStateOf(false) }
+
+    // Trạng thái thu âm trả lời vấn đáp vòng kế tiếp (Multi-Turn Oral Exam)
+    val oralRecorder = remember { AudioLectureRecorder(context) }
+    var isOralRecording by remember { mutableStateOf(false) }
+    var oralElapsedSec by remember { mutableIntStateOf(0) }
+    var oralAmplitude by remember { mutableFloatStateOf(0.06f) }
+    var oralAudioUri by remember(result.sessionId, result.turnCount) { mutableStateOf<Uri?>(null) }
+    var oralAudioFile by remember(result.sessionId, result.turnCount) { mutableStateOf<File?>(null) }
+
+    DisposableEffect(oralRecorder) {
+        onDispose { oralRecorder.stop() }
+    }
+
+    val oralMicPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            runCatching {
+                oralRecorder.start("feynman_oral_reply")
+                isOralRecording = true
+                oralElapsedSec = 0
+                oralAmplitude = 0.06f
+            }
+        }
+    }
+
+    val oralAudioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            oralAudioUri = uri
+            oralAudioFile = null
+        }
+    }
+
+    LaunchedEffect(isOralRecording) {
+        if (isOralRecording) {
+            var tick = 0
+            while (isOralRecording) {
+                delay(125L)
+                oralAmplitude = oralRecorder.getNormalizedAmplitude()
+                tick++
+                if (tick % 8 == 0) oralElapsedSec++
+            }
+        } else oralAmplitude = 0.06f
+    }
+
     val score = result.masteryScore.coerceIn(0, 100)
     val (scoreBg, scoreFg, scoreBorder) = when {
         score >= 80 -> Triple(semantics.tealSoft, semantics.tealText, StudyAiPalette.Teal)
@@ -1214,19 +1266,234 @@ private fun FeynmanEvaluationCard(
                 }
             }
 
+            if (result.oralTurns.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Lịch sử vấn đáp mô phỏng (${result.oralTurns.size} vòng phản biện)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    result.oralTurns.forEach { turn ->
+                        val tScore = turn.answerScore.coerceIn(0, 100)
+                        val (tBg, tFg, tBorder) = when {
+                            tScore >= 80 -> Triple(semantics.tealSoft, semantics.tealText, StudyAiPalette.Teal)
+                            tScore >= 55 -> Triple(semantics.amberSoft, semantics.amberText, StudyAiPalette.Amber)
+                            else -> Triple(semantics.roseSoft, semantics.roseText, StudyAiPalette.Rose)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, tBorder.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Vòng ${turn.turnNumber}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Surface(shape = RoundedCornerShape(6.dp), color = tBg) {
+                                        Text(
+                                            text = "$tScore/100 • ${turn.verdictBadge.ifBlank { "Đã chấm" }}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = tFg,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                                if (turn.questionAsked.isNotBlank()) {
+                                    Text(
+                                        text = "Hỏi: ${turn.questionAsked}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (turn.studentTranscript.isNotBlank()) {
+                                    Text(
+                                        text = "Bạn trả lời (${turn.durationSec.toInt()}s): \"${turn.studentTranscript}\"",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                if (turn.lecturerFeedback.isNotBlank()) {
+                                    Text(
+                                        text = "Nhận xét: ${turn.lecturerFeedback}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = tFg,
+                                    )
+                                }
+                                if (turn.modelAnswerSummary.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = "Đáp án chuẩn: ${turn.modelAnswerSummary}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(8.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (result.socraticQuestion.isNotBlank()) {
+                val nextRound = result.oralTurns.size + 2
+                val activeSessionId = result.sessionId ?: 0L
+                val canReplyNow = activeSessionId > 0L && onReplyOral != null
+                val oralLabel = resolveDisplayFileName(context, oralAudioUri) ?: oralAudioFile?.name
+
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = semantics.primarySoft,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Default.Psychology, null, tint = semantics.primaryText, modifier = Modifier.size(18.dp))
-                            Text("Câu hỏi vấn đáp Socratic", style = MaterialTheme.typography.titleSmall, color = semantics.primaryText)
+                            Text(
+                                text = "Câu hỏi vấn đáp Socratic (Vòng $nextRound)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = semantics.primaryText,
+                            )
                         }
                         Text(result.socraticQuestion, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurface)
+
+                        if (canReplyNow) {
+                            AnimatedVisibility(visible = isOralRecording) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "%02d:%02d".format(oralElapsedSec / 60, oralElapsedSec % 60),
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = StudyAiPalette.Rose,
+                                    )
+                                    Live16BarWaveform(isRecording = isOralRecording, amplitude = oralAmplitude)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!isOralRecording) {
+                                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                            if (granted) {
+                                                runCatching {
+                                                    oralRecorder.start("feynman_oral_reply")
+                                                    isOralRecording = true
+                                                    oralElapsedSec = 0
+                                                }
+                                            } else {
+                                                oralMicPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        } else {
+                                            val rec = oralRecorder.stop()
+                                            isOralRecording = false
+                                            if (rec != null) {
+                                                oralAudioFile = rec
+                                                oralAudioUri = Uri.fromFile(rec)
+                                            }
+                                        }
+                                    },
+                                    enabled = !isReplyingOral,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isOralRecording) StudyAiPalette.Rose else MaterialTheme.colorScheme.primary,
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (isOralRecording) semantics.roseSoft else MaterialTheme.colorScheme.surface,
+                                        contentColor = if (isOralRecording) semantics.roseText else semantics.primaryText,
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isOralRecording) Icons.Default.Stop else Icons.Default.Mic,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = when {
+                                            isOralRecording -> "Dừng (%02d:%02d)".format(oralElapsedSec / 60, oralElapsedSec % 60)
+                                            oralAudioUri != null -> "Thu lại"
+                                            else -> "Trả lời tiếp câu hỏi"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { oralAudioPicker.launch(arrayOf("audio/*", "video/mp4")) },
+                                    enabled = !isOralRecording && !isReplyingOral,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.surface,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                    ),
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text("File", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+
+                            if (oralLabel != null && !isOralRecording) {
+                                Text(
+                                    text = "Câu trả lời đã sẵn sàng: $oralLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantics.tealText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Button(
+                                    onClick = {
+                                        oralAudioUri?.let { uri -> onReplyOral?.invoke(activeSessionId, uri) }
+                                    },
+                                    enabled = !isReplyingOral,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = Color.White,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp),
+                                ) {
+                                    if (isReplyingOral) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("Đang chấm vòng $nextRound...", style = MaterialTheme.typography.labelLarge)
+                                    } else {
+                                        Text("Nộp câu trả lời vòng $nextRound", style = MaterialTheme.typography.labelLarge)
+                                    }
+                                }
+                            }
+                        }
+
                         if (result.socraticHintAnswer.isNotBlank()) {
                             TextButton(
                                 onClick = { showHint = !showHint },

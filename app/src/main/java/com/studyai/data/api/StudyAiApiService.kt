@@ -146,6 +146,19 @@ interface StudyAiApiService {
         @Part("language") language: RequestBody? = null,
     ): Response<FeynmanEvalResponseDto>
 
+    @Multipart
+    @POST("api/v1/feynman/sessions/{sessionId}/reply")
+    suspend fun replyFeynmanOralQuestion(
+        @Path("sessionId") sessionId: Long,
+        @Part audioFile: MultipartBody.Part,
+        @Part("language") language: RequestBody? = null,
+    ): Response<FeynmanEvalResponseDto>
+
+    @GET("api/v1/courses/{courseId}/exam-readiness")
+    suspend fun getCourseExamReadiness(
+        @Path("courseId") courseId: Long
+    ): Response<CourseExamReadinessResponseDto>
+
     @POST("api/v1/lectures/{lectureId}/quizzes/generate")
     suspend fun generateLectureQuiz(
         @Path("lectureId") lectureId: Long,

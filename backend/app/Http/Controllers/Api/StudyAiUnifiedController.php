@@ -259,6 +259,8 @@ class StudyAiUnifiedController extends Controller
 
     public function streamLectureAudio(int $lectureId)
     {
+        @set_time_limit(0);
+
         $lecture = DB::table('lectures')->where('id', $lectureId)->first();
         if (!$lecture || empty($lecture->audio_file_path)) {
             return response()->json(['message' => 'Không tìm thấy file âm thanh của bài giảng.'], 404);
@@ -1298,6 +1300,66 @@ class StudyAiUnifiedController extends Controller
      * 8. FEYNMAN VOICE CHECK (TỰ GIẢNG LẠI & VẤN ĐÁP BẰNG GIỌNG NÓI)
      * =========================================================================
      */
+    private function inferSlideNumberFromDocumentText(string $needle, string $docText): int
+    {
+        $needleClean = mb_strtolower(trim($needle));
+        if ($needleClean === '' || trim($docText) === '') {
+            return 1;
+        }
+        $words = preg_split('/[^\p{L}\p{N}_]+/u', $needleClean, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        $keywords = array_values(array_unique(array_filter($words, fn ($w) => mb_strlen($w) >= 3)));
+        if (empty($keywords)) {
+            return 1;
+        }
+
+        $pageScores = [];
+        foreach (preg_split('/\r\n|\n|\r/', $docText) ?: [] as $line) {
+            if (!preg_match('/^\[Trang\s+(\d+)\]\s*(.+)$/iu', trim($line), $m)) {
+                continue;
+            }
+            $pNum = max(1, (int) $m[1]);
+            $hay = mb_strtolower($m[2]);
+            $hit = 0;
+            foreach ($keywords as $kw) {
+                if (str_contains($hay, $kw)) {
+                    $hit++;
+                }
+            }
+            if ($hit > 0) {
+                $pageScores[$pNum] = ($pageScores[$pNum] ?? 0) + $hit;
+            }
+        }
+        if (empty($pageScores)) {
+            return 1;
+        }
+        arsort($pageScores);
+        return (int) array_key_first($pageScores);
+    }
+
+    private function resolveLectureIdForFeynman(?int $courseId, ?int $lectureId, string $documentTitle): ?int
+    {
+        if ($lectureId && DB::table('lectures')->where('id', $lectureId)->exists()) {
+            return $lectureId;
+        }
+        if (!$courseId) {
+            return null;
+        }
+        $cleanTitle = mb_strtolower(trim($documentTitle));
+        $lectures = DB::table('lectures')->where('course_id', $courseId)->orderByDesc('id')->get();
+        if ($lectures->isEmpty()) {
+            return null;
+        }
+        if ($cleanTitle !== '') {
+            foreach ($lectures as $lec) {
+                $lt = mb_strtolower(trim((string) $lec->title));
+                if ($lt !== '' && ($lt === $cleanTitle || str_contains($lt, $cleanTitle) || str_contains($cleanTitle, $lt))) {
+                    return (int) $lec->id;
+                }
+            }
+        }
+        return $lectures->count() === 1 ? (int) $lectures->first()->id : null;
+    }
+
     public function evaluateFeynmanVoice(Request $request)
     {
         @set_time_limit(600);
@@ -1455,11 +1517,243 @@ class StudyAiUnifiedController extends Controller
 
             $data = $resp->json();
             $data['document_title'] = $documentTitle;
+
+            $rawGaps = is_array($data['gaps_or_misconceptions'] ?? null) ? $data['gaps_or_misconceptions'] : [];
+            $normalizedGaps = [];
+            foreach ($rawGaps as $g) {
+                $headline = trim((string) ($g['headline'] ?? ''));
+                $correction = trim((string) ($g['correction'] ?? ''));
+                $slideNo = !empty($g['slide_number']) && (int) $g['slide_number'] > 0
+                    ? (int) $g['slide_number']
+                    : $this->inferSlideNumberFromDocumentText("{$headline} {$correction}", $documentText);
+                $normalizedGaps[] = [
+                    'issue_type' => (string) ($g['issue_type'] ?? 'missing'),
+                    'headline' => $headline,
+                    'correction' => $correction,
+                    'slide_number' => $slideNo,
+                    'resolved' => false,
+                ];
+            }
+            $data['gaps_or_misconceptions'] = $normalizedGaps;
+
+            $sessionId = null;
+            if (Schema::hasTable('feynman_sessions')) {
+                $linkedLectureId = $this->resolveLectureIdForFeynman($courseId, $lectureId, $documentTitle);
+                $turnsPayload = [
+                    'round1' => [
+                        'student_transcript' => (string) ($data['student_transcript'] ?? ''),
+                        'duration_sec' => (float) ($data['duration_sec'] ?? 0.0),
+                        'verdict_title' => (string) ($data['verdict_title'] ?? ''),
+                        'overall_feedback' => (string) ($data['overall_feedback'] ?? ''),
+                        'correct_points' => is_array($data['correct_points'] ?? null) ? $data['correct_points'] : [],
+                    ],
+                    'followups' => [],
+                ];
+                try {
+                    $sessionId = DB::table('feynman_sessions')->insertGetId([
+                        'course_id' => $courseId,
+                        'lecture_id' => $linkedLectureId,
+                        'vault_slide_id' => $vaultSlideId,
+                        'document_title' => mb_substr($documentTitle, 0, 250),
+                        'document_excerpt' => mb_substr($documentText, 0, 16000),
+                        'mastery_score' => max(0, min(100, (int) ($data['mastery_score'] ?? 0))),
+                        'turn_count' => 1,
+                        'gaps_json' => json_encode($normalizedGaps, JSON_UNESCAPED_UNICODE),
+                        'turns_json' => json_encode($turnsPayload, JSON_UNESCAPED_UNICODE),
+                        'current_socratic_question' => (string) ($data['socratic_question'] ?? ''),
+                        'current_socratic_hint' => (string) ($data['socratic_hint_answer'] ?? ''),
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                } catch (\Throwable $se) {
+                    Log::warning('Failed to persist feynman_session: ' . $se->getMessage());
+                }
+            }
+
+            $data['session_id'] = $sessionId;
+            $data['turn_count'] = 1;
+            $data['oral_turns'] = [];
+
             return response()->json($data);
         } catch (\Throwable $e) {
             Log::error('evaluateFeynmanVoice error: ' . $e->getMessage());
             return response()->json([
                 'error' => 'Lỗi kết nối AI Service khi chấm bài tự giảng lại.',
+                'message' => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * POST /api/v1/feynman/sessions/{sessionId}/reply
+     * Phòng thi vấn đáp mô phỏng nhiều vòng (Multi-Turn Socratic Oral Exam).
+     */
+    public function replyFeynmanOralQuestion(Request $request, int $sessionId)
+    {
+        @set_time_limit(600);
+        @ini_set('max_execution_time', '600');
+        @ini_set('memory_limit', '1024M');
+
+        if (!Schema::hasTable('feynman_sessions')) {
+            return response()->json(['error' => 'Bảng feynman_sessions chưa được tạo. Hãy chạy php artisan migrate.'], 500);
+        }
+
+        $validated = $request->validate([
+            'audio_file' => 'required|file|max:524288',
+            'language' => 'nullable|string|max:12',
+        ]);
+
+        $session = DB::table('feynman_sessions')->where('id', $sessionId)->first();
+        if (!$session) {
+            return response()->json(['error' => 'Không tìm thấy phiên vấn đáp Feynman.'], 404);
+        }
+
+        $currentQuestion = trim((string) ($session->current_socratic_question ?? ''));
+        $docText = trim((string) ($session->document_excerpt ?? ''));
+        if ($currentQuestion === '' || $docText === '') {
+            return response()->json(['error' => 'Phiên vấn đáp thiếu câu hỏi hoặc nội dung tài liệu gốc.'], 422);
+        }
+
+        $courseTitle = 'Đại học';
+        if ($session->course_id) {
+            $c = DB::table('courses')->where('id', $session->course_id)->first();
+            if ($c && !empty($c->name)) {
+                $courseTitle = (string) $c->name;
+            }
+        }
+
+        $turnsPayload = json_decode((string) ($session->turns_json ?? '{}'), true);
+        if (!is_array($turnsPayload)) {
+            $turnsPayload = [];
+        }
+        $round1 = is_array($turnsPayload['round1'] ?? null) ? $turnsPayload['round1'] : [];
+        $followups = is_array($turnsPayload['followups'] ?? null) ? array_values($turnsPayload['followups']) : [];
+        $nextTurnNumber = count($followups) + 2;
+
+        $gaps = json_decode((string) ($session->gaps_json ?? '[]'), true);
+        if (!is_array($gaps)) {
+            $gaps = [];
+        }
+
+        $aiUrl = rtrim((string) env('AI_SERVICE_URL', 'http://127.0.0.1:8001'), '/');
+        $aiApiPrefix = str_contains($aiUrl, '/api/v1') ? $aiUrl : "{$aiUrl}/api/v1";
+
+        $audioFile = $request->file('audio_file');
+        $origAudioName = $audioFile->getClientOriginalName() ?: "oral_round_{$nextTurnNumber}.m4a";
+        if (!str_contains($origAudioName, '.')) {
+            $origAudioName .= '.m4a';
+        }
+
+        try {
+            $resp = Http::timeout(300)
+                ->attach('audio_file', fopen($audioFile->getRealPath(), 'r'), $origAudioName)
+                ->post("{$aiApiPrefix}/pipeline/feynman-oral-followup", [
+                    'document_text' => $docText,
+                    'current_question' => $currentQuestion,
+                    'document_title' => (string) $session->document_title,
+                    'course_title' => $courseTitle,
+                    'turn_number' => $nextTurnNumber,
+                    'previous_mastery_score' => (int) ($session->mastery_score ?? 60),
+                    'previous_turns_json' => json_encode($followups, JSON_UNESCAPED_UNICODE),
+                    'language' => $validated['language'] ?? 'auto',
+                ]);
+
+            if (!$resp->successful()) {
+                return response()->json([
+                    'error' => 'AI Service không thể chấm câu trả lời vấn đáp lúc này.',
+                    'detail' => $resp->body(),
+                ], $resp->status());
+            }
+
+            $res = $resp->json();
+            $answerScore = max(0, min(100, (int) ($res['answer_score'] ?? 0)));
+            $updatedMastery = max(0, min(100, (int) ($res['updated_mastery_score'] ?? $session->mastery_score)));
+            $modelAnswer = (string) ($res['model_answer_summary'] ?? '');
+
+            $newTurn = [
+                'turn_number' => $nextTurnNumber,
+                'question_asked' => $currentQuestion,
+                'student_transcript' => (string) ($res['student_transcript'] ?? ''),
+                'duration_sec' => (float) ($res['duration_sec'] ?? 0.0),
+                'answer_score' => $answerScore,
+                'verdict_badge' => (string) ($res['verdict_badge'] ?? ''),
+                'lecturer_feedback' => (string) ($res['lecturer_feedback'] ?? ''),
+                'model_answer_summary' => $modelAnswer,
+            ];
+            $followups[] = $newTurn;
+            $turnsPayload['round1'] = $round1;
+            $turnsPayload['followups'] = $followups;
+
+            // Cập nhật trạng thái lỗ hổng trong phiên để đồng bộ sang Exam Readiness Heatmap
+            $resolvedNeedle = mb_strtolower(trim((string) ($res['resolved_gap_headline'] ?? '')));
+            if ($resolvedNeedle !== '' || $answerScore >= 80) {
+                $qLower = mb_strtolower($currentQuestion);
+                foreach ($gaps as &$g) {
+                    if (!empty($g['resolved'])) {
+                        continue;
+                    }
+                    $gh = mb_strtolower(trim((string) ($g['headline'] ?? '')));
+                    if ($resolvedNeedle !== '' && $gh !== '' && (str_contains($gh, $resolvedNeedle) || str_contains($resolvedNeedle, $gh))) {
+                        $g['resolved'] = true;
+                        break;
+                    }
+                    if ($answerScore >= 80 && $gh !== '' && str_contains($qLower, mb_substr($gh, 0, min(12, mb_strlen($gh))))) {
+                        $g['resolved'] = true;
+                        break;
+                    }
+                }
+                unset($g);
+            }
+
+            $missedHeadline = trim((string) ($res['missed_point_headline'] ?? ''));
+            if ($answerScore < 75 && $missedHeadline !== '') {
+                $missedSlide = !empty($res['missed_slide_number']) && (int) $res['missed_slide_number'] > 0
+                    ? (int) $res['missed_slide_number']
+                    : $this->inferSlideNumberFromDocumentText("{$missedHeadline} {$currentQuestion} {$modelAnswer}", $docText);
+                $gaps[] = [
+                    'issue_type' => 'oral_defense',
+                    'headline' => $missedHeadline,
+                    'correction' => $modelAnswer !== '' ? $modelAnswer : (string) ($res['lecturer_feedback'] ?? ''),
+                    'slide_number' => $missedSlide,
+                    'resolved' => false,
+                ];
+            }
+
+            $nextQ = (string) ($res['next_socratic_question'] ?? '');
+            $nextHint = (string) ($res['next_socratic_hint'] ?? '');
+
+            DB::table('feynman_sessions')->where('id', $sessionId)->update([
+                'mastery_score' => $updatedMastery,
+                'turn_count' => $nextTurnNumber,
+                'gaps_json' => json_encode($gaps, JSON_UNESCAPED_UNICODE),
+                'turns_json' => json_encode($turnsPayload, JSON_UNESCAPED_UNICODE),
+                'current_socratic_question' => $nextQ,
+                'current_socratic_hint' => $nextHint,
+                'updated_at' => now(),
+            ]);
+
+            $activeGaps = array_values(array_filter($gaps, fn ($g) => empty($g['resolved'])));
+
+            return response()->json([
+                'status' => 'success',
+                'session_id' => $sessionId,
+                'turn_count' => $nextTurnNumber,
+                'document_title' => (string) $session->document_title,
+                'student_transcript' => (string) ($round1['student_transcript'] ?? $newTurn['student_transcript']),
+                'duration_sec' => (float) ($round1['duration_sec'] ?? $newTurn['duration_sec']),
+                'mastery_score' => $updatedMastery,
+                'verdict_title' => (string) ($round1['verdict_title'] ?? $newTurn['verdict_badge']),
+                'overall_feedback' => (string) ($round1['overall_feedback'] ?? $newTurn['lecturer_feedback']),
+                'correct_points' => is_array($round1['correct_points'] ?? null) ? $round1['correct_points'] : [],
+                'gaps_or_misconceptions' => $activeGaps,
+                'socratic_question' => $nextQ,
+                'socratic_hint_answer' => $nextHint,
+                'oral_turns' => $followups,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('replyFeynmanOralQuestion error: ' . $e->getMessage());
+            return response()->json([
+                'error' => 'Lỗi kết nối AI Service khi chấm câu trả lời vấn đáp.',
                 'message' => $e->getMessage(),
             ], 500);
         }
@@ -1495,6 +1789,7 @@ class StudyAiUnifiedController extends Controller
                     'difficulty_tag' => (string) ($qr->difficulty_tag ?: 'core'),
                     'last_selected_index' => $qr->last_selected_index !== null ? (int) $qr->last_selected_index : null,
                     'is_last_correct' => $qr->is_last_correct !== null ? (bool) $qr->is_last_correct : null,
+                    'wrong_count' => property_exists($qr, 'wrong_count') && $qr->wrong_count !== null ? (int) $qr->wrong_count : 0,
                 ];
             }
         }
@@ -1797,10 +2092,30 @@ class StudyAiUnifiedController extends Controller
         $slideTotal = [];
         $slideCorrect = [];
 
-        DB::transaction(function () use ($qRows, $answerMap, $quizId, $quiz, $total, &$correctCount, &$slideTotal, &$slideCorrect) {
+        $hasWrongCountCol = Schema::hasColumn('course_quiz_questions', 'wrong_count');
+
+        DB::transaction(function () use ($qRows, $answerMap, $quizId, $quiz, $total, $hasWrongCountCol, &$correctCount, &$slideTotal, &$slideCorrect) {
+            $isPartialRetry = (count($answerMap) > 0 && count($answerMap) < $total);
             foreach ($qRows as $qr) {
                 $qId = (int) $qr->id;
-                $selected = array_key_exists($qId, $answerMap) ? $answerMap[$qId] : -1;
+                $wasAnsweredNow = array_key_exists($qId, $answerMap);
+
+                if ($isPartialRetry && !$wasAnsweredNow) {
+                    $isCorrect = ($qr->is_last_correct !== null && (bool) $qr->is_last_correct);
+                    if ($isCorrect) {
+                        $correctCount++;
+                    }
+                    if ($qr->slide_number !== null && (int) $qr->slide_number > 0) {
+                        $sNum = (int) $qr->slide_number;
+                        $slideTotal[$sNum] = ($slideTotal[$sNum] ?? 0) + 1;
+                        if ($isCorrect) {
+                            $slideCorrect[$sNum] = ($slideCorrect[$sNum] ?? 0) + 1;
+                        }
+                    }
+                    continue;
+                }
+
+                $selected = $wasAnsweredNow ? $answerMap[$qId] : -1;
                 $isCorrect = ($selected >= 0 && $selected === (int) $qr->correct_index);
                 if ($isCorrect) {
                     $correctCount++;
@@ -1812,13 +2127,20 @@ class StudyAiUnifiedController extends Controller
                         $slideCorrect[$sNum] = ($slideCorrect[$sNum] ?? 0) + 1;
                     }
                 }
+
+                $updates = [
+                    'last_selected_index' => $selected >= 0 ? $selected : null,
+                    'is_last_correct' => $isCorrect,
+                    'updated_at' => now(),
+                ];
+                if ($hasWrongCountCol && !$isCorrect) {
+                    $prevWrong = property_exists($qr, 'wrong_count') ? (int) ($qr->wrong_count ?? 0) : 0;
+                    $updates['wrong_count'] = $prevWrong + 1;
+                }
+
                 DB::table('course_quiz_questions')
                     ->where('id', $qId)
-                    ->update([
-                        'last_selected_index' => $selected >= 0 ? $selected : null,
-                        'is_last_correct' => $isCorrect,
-                        'updated_at' => now(),
-                    ]);
+                    ->update($updates);
             }
 
             $scorePercent = $total > 0 ? (int) round(($correctCount / $total) * 100) : 0;
@@ -1890,6 +2212,308 @@ class StudyAiUnifiedController extends Controller
         return response()->json([
             'deleted' => true,
             'id' => $quizId,
+        ]);
+    }
+
+    /**
+     * =========================================================================
+     * 10. BẢN ĐỒ NHIỆT LỖ HỔNG KIẾN THỨC TRƯỚC KỲ THI (EXAM READINESS HEATMAP)
+     * =========================================================================
+     * GET /api/v1/courses/{courseId}/exam-readiness
+     */
+    public function getCourseExamReadiness(int $courseId)
+    {
+        $course = DB::table('courses')->where('id', $courseId)->first();
+        if (!$course) {
+            return response()->json(['error' => 'Course not found'], 404);
+        }
+
+        $lectures = DB::table('lectures')
+            ->where('course_id', $courseId)
+            ->orderByDesc('id')
+            ->get();
+        $lectureIds = $lectures->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $lectureTitles = [];
+        foreach ($lectures as $lec) {
+            $lectureTitles[(int) $lec->id] = (string) $lec->title;
+        }
+
+        // Xây bản đồ (lecture_id, slide_page) -> earliest positive timestamp_start_sec từ inline_block_notes
+        $slideTimestamps = [];
+        if (!empty($lectureIds) && Schema::hasTable('inline_block_notes')) {
+            $noteRows = DB::table('inline_block_notes')
+                ->whereIn('lecture_id', $lectureIds)
+                ->where('timestamp_start_sec', '>', 0)
+                ->orderBy('timestamp_start_sec')
+                ->get(['lecture_id', 'block_id', 'timestamp_start_sec']);
+            foreach ($noteRows as $nr) {
+                $bId = (string) ($nr->block_id ?? '');
+                if (preg_match('/^(?:slide_|s)(\d+)_b(\d+)$/i', $bId, $m)) {
+                    $key = ((int) $nr->lecture_id) . ':' . ((int) $m[1]);
+                    $ts = (float) $nr->timestamp_start_sec;
+                    if (!isset($slideTimestamps[$key]) || $ts < $slideTimestamps[$key]) {
+                        $slideTimestamps[$key] = $ts;
+                    }
+                }
+            }
+        }
+
+        $formatTs = function (float $sec): string {
+            if ($sec <= 0.0) {
+                return '';
+            }
+            $total = (int) floor($sec);
+            return sprintf('%02d:%02d', intdiv($total, 60), $total % 60);
+        };
+
+        $rawItems = [];
+        $slideSignals = []; // key "lecId:slideNo" => ['lecture_id'=>, 'slide_number'=>, 'heat'=>, 'count'=>, 'ts'=>]
+
+        $registerSlide = function (int $lecId, int $slideNo, int $baseHeat) use (&$slideSignals, $slideTimestamps): void {
+            if ($lecId <= 0 || $slideNo <= 0) {
+                return;
+            }
+            $key = "{$lecId}:{$slideNo}";
+            if (!isset($slideSignals[$key])) {
+                $slideSignals[$key] = [
+                    'lecture_id' => $lecId,
+                    'slide_number' => $slideNo,
+                    'heat' => $baseHeat,
+                    'count' => 1,
+                    'ts' => (float) ($slideTimestamps[$key] ?? 0.0),
+                ];
+            } else {
+                // Cộng điểm nhiệt +10 cho mỗi tín hiệu bổ sung trên cùng 1 slide (tối đa 99)
+                $slideSignals[$key]['heat'] = min(99, max($slideSignals[$key]['heat'], $baseHeat) + 10);
+                $slideSignals[$key]['count'] += 1;
+            }
+        };
+
+        $confusedCount = 0;
+        $wrongQuizCount = 0;
+        $feynmanGapCount = 0;
+
+        // Tín hiệu 1: Khối nội dung sinh viên gắn cờ "Chưa hiểu"
+        if (!empty($lectureIds) && Schema::hasTable('lecture_slide_blocks')) {
+            $confusedBlocks = DB::table('lecture_slide_blocks')
+                ->whereIn('lecture_id', $lectureIds)
+                ->where('is_confused', true)
+                ->orderByDesc('updated_at')
+                ->get(['id', 'lecture_id', 'slide_page', 'original_slide_text']);
+            foreach ($confusedBlocks as $cb) {
+                $lecId = (int) $cb->lecture_id;
+                $sNo = max(1, (int) $cb->slide_page);
+                $ts = (float) ($slideTimestamps["{$lecId}:{$sNo}"] ?? 0.0);
+                $confusedCount++;
+                $registerSlide($lecId, $sNo, 42);
+                $rawItems[] = [
+                    'id' => "conf_{$cb->id}",
+                    'source_type' => 'confused_block',
+                    'base_heat' => 42,
+                    'badge_label' => 'Gắn cờ Chưa hiểu',
+                    'title' => mb_substr(trim((string) $cb->original_slide_text), 0, 120) ?: "Nội dung Trang {$sNo}",
+                    'detail' => "Bạn đã đánh dấu đoạn này là Chưa hiểu ở Trang {$sNo}. Hãy đọc lại ghi chú và nghe lại đúng mốc giảng.",
+                    'lecture_id' => $lecId,
+                    'lecture_title' => $lectureTitles[$lecId] ?? "Bài #{$lecId}",
+                    'slide_number' => $sNo,
+                    'timestamp_sec' => round($ts, 2),
+                    'timestamp_label' => $formatTs($ts),
+                    'quiz_id' => null,
+                ];
+            }
+        }
+
+        // Tín hiệu 2: Câu hỏi Quiz làm sai hoặc sai lặp lại nhiều lần
+        if (Schema::hasTable('course_quizzes') && Schema::hasTable('course_quiz_questions')) {
+            $hasWrongCol = Schema::hasColumn('course_quiz_questions', 'wrong_count');
+            $quizRows = DB::table('course_quiz_questions as q')
+                ->join('course_quizzes as cq', 'cq.id', '=', 'q.quiz_id')
+                ->where('cq.course_id', $courseId)
+                ->where(function ($query) use ($hasWrongCol) {
+                    $query->where('q.is_last_correct', false);
+                    if ($hasWrongCol) {
+                        $query->orWhere('q.wrong_count', '>=', 2);
+                    }
+                })
+                ->select([
+                    'q.id',
+                    'q.quiz_id',
+                    'q.question_text',
+                    'q.explanation',
+                    'q.slide_number',
+                    'q.is_last_correct',
+                    'cq.lecture_id',
+                    'cq.title as quiz_title',
+                    $hasWrongCol ? 'q.wrong_count' : DB::raw('0 as wrong_count'),
+                ])
+                ->get();
+
+            foreach ($quizRows as $qr) {
+                $lecId = $qr->lecture_id !== null ? (int) $qr->lecture_id : ($lectureIds[0] ?? 0);
+                $sNo = $qr->slide_number !== null && (int) $qr->slide_number > 0 ? (int) $qr->slide_number : 1;
+                $wCount = max(0, (int) ($qr->wrong_count ?? 0));
+                $stillWrong = ($qr->is_last_correct === 0 || $qr->is_last_correct === false);
+                $ts = $lecId > 0 ? (float) ($slideTimestamps["{$lecId}:{$sNo}"] ?? 0.0) : 0.0;
+
+                if ($stillWrong) {
+                    $effectiveWrong = max(1, $wCount);
+                    $heat = min(92, 38 + min(36, 15 * $effectiveWrong));
+                    $badge = $effectiveWrong >= 2 ? "Sai Quiz {$effectiveWrong} lần" : 'Làm sai câu Quiz';
+                    $wrongQuizCount++;
+                } else {
+                    $heat = 28;
+                    $badge = "Từng sai {$wCount} lần";
+                }
+
+                $registerSlide($lecId, $sNo, $heat);
+                $rawItems[] = [
+                    'id' => "quiz_{$qr->id}",
+                    'source_type' => 'wrong_quiz',
+                    'base_heat' => $heat,
+                    'badge_label' => $badge,
+                    'title' => mb_substr(trim((string) $qr->question_text), 0, 130),
+                    'detail' => trim((string) ($qr->explanation ?? '')) ?: "Thuộc bộ đề \"{$qr->quiz_title}\" (Trang {$sNo}).",
+                    'lecture_id' => $lecId > 0 ? $lecId : null,
+                    'lecture_title' => $lecId > 0 ? ($lectureTitles[$lecId] ?? (string) $qr->quiz_title) : (string) $qr->quiz_title,
+                    'slide_number' => $sNo,
+                    'timestamp_sec' => round($ts, 2),
+                    'timestamp_label' => $formatTs($ts),
+                    'quiz_id' => (int) $qr->quiz_id,
+                ];
+            }
+        }
+
+        // Tín hiệu 3: Ý bỏ sót / hiểu nhầm từ Feynman & các vòng vấn đáp Socratic chưa giải quyết
+        if (Schema::hasTable('feynman_sessions')) {
+            $sessions = DB::table('feynman_sessions')
+                ->where('course_id', $courseId)
+                ->orderByDesc('id')
+                ->limit(15)
+                ->get();
+            foreach ($sessions as $fs) {
+                $gaps = json_decode((string) ($fs->gaps_json ?? '[]'), true);
+                if (!is_array($gaps)) {
+                    continue;
+                }
+                $lecId = $fs->lecture_id !== null ? (int) $fs->lecture_id : ($lectureIds[0] ?? 0);
+                foreach ($gaps as $gIdx => $gap) {
+                    if (!empty($gap['resolved'])) {
+                        continue;
+                    }
+                    $issueType = (string) ($gap['issue_type'] ?? 'missing');
+                    $sNo = !empty($gap['slide_number']) && (int) $gap['slide_number'] > 0
+                        ? (int) $gap['slide_number']
+                        : 1;
+                    $ts = $lecId > 0 ? (float) ($slideTimestamps["{$lecId}:{$sNo}"] ?? 0.0) : 0.0;
+                    $heat = match ($issueType) {
+                        'misconception' => 44,
+                        'oral_defense' => 40,
+                        default => 34,
+                    };
+                    $badge = match ($issueType) {
+                        'misconception' => 'Hiểu nhầm Feynman',
+                        'oral_defense' => 'Lúng túng vấn đáp',
+                        default => 'Bỏ sót ý Feynman',
+                    };
+                    $feynmanGapCount++;
+                    $registerSlide($lecId, $sNo, $heat);
+                    $rawItems[] = [
+                        'id' => "feyn_{$fs->id}_{$gIdx}",
+                        'source_type' => 'feynman_gap',
+                        'base_heat' => $heat,
+                        'badge_label' => $badge,
+                        'title' => trim((string) ($gap['headline'] ?? 'Ý còn thiếu khi tự giảng lại')),
+                        'detail' => trim((string) ($gap['correction'] ?? '')) ?: "Cần xem lại trong tài liệu \"{$fs->document_title}\".",
+                        'lecture_id' => $lecId > 0 ? $lecId : null,
+                        'lecture_title' => $lecId > 0 ? ($lectureTitles[$lecId] ?? (string) $fs->document_title) : (string) $fs->document_title,
+                        'slide_number' => $sNo,
+                        'timestamp_sec' => round($ts, 2),
+                        'timestamp_label' => $formatTs($ts),
+                        'quiz_id' => null,
+                    ];
+                }
+            }
+        }
+
+        // Áp dụng điểm nhiệt cộng dồn từ bản đồ slide & xếp hạng ưu tiên cao -> thấp
+        $scoredItems = [];
+        foreach ($rawItems as $item) {
+            $lecId = (int) ($item['lecture_id'] ?? 0);
+            $sNo = (int) ($item['slide_number'] ?? 1);
+            $slideHeat = ($lecId > 0 && isset($slideSignals["{$lecId}:{$sNo}"]))
+                ? (int) $slideSignals["{$lecId}:{$sNo}"]['heat']
+                : (int) $item['base_heat'];
+            $finalHeat = min(99, max((int) $item['base_heat'], $slideHeat));
+            $severity = $finalHeat >= 65 ? 'critical' : ($finalHeat >= 38 ? 'warning' : 'safe');
+            $item['heat_score'] = $finalHeat;
+            $item['severity'] = $severity;
+            unset($item['base_heat']);
+            $scoredItems[] = $item;
+        }
+
+        usort($scoredItems, fn ($a, $b) => $b['heat_score'] <=> $a['heat_score']);
+        $priorityItems = [];
+        foreach (array_slice($scoredItems, 0, 10) as $idx => $it) {
+            $it['rank'] = $idx + 1;
+            $priorityItems[] = $it;
+        }
+
+        // Xây bản đồ nhiệt theo từng bài giảng
+        $cellsByLecture = [];
+        foreach ($slideSignals as $sig) {
+            $lecId = (int) $sig['lecture_id'];
+            $heat = (int) $sig['heat'];
+            $lvl = $heat >= 65 ? 'critical' : ($heat >= 38 ? 'warning' : 'safe');
+            $cellsByLecture[$lecId][] = [
+                'slide_number' => (int) $sig['slide_number'],
+                'heat_score' => $heat,
+                'level' => $lvl,
+                'signal_count' => (int) $sig['count'],
+                'timestamp_sec' => round((float) $sig['ts'], 2),
+                'timestamp_label' => $formatTs((float) $sig['ts']),
+            ];
+        }
+
+        $lectureHeatmaps = [];
+        foreach ($cellsByLecture as $lecId => $cells) {
+            usort($cells, fn ($a, $b) => $a['slide_number'] <=> $b['slide_number']);
+            $crit = count(array_filter($cells, fn ($c) => $c['level'] === 'critical'));
+            $warn = count(array_filter($cells, fn ($c) => $c['level'] === 'warning'));
+            $lectureHeatmaps[] = [
+                'lecture_id' => (int) $lecId,
+                'lecture_title' => $lectureTitles[$lecId] ?? "Bài #{$lecId}",
+                'critical_count' => $crit,
+                'warning_count' => $warn,
+                'hot_slides' => $cells,
+            ];
+        }
+
+        // Tính điểm sẵn sàng thi (0..100) dựa trên 3 tín hiệu thực + điểm Quiz/Feynman
+        $totalPenalty = ($confusedCount * 8) + ($wrongQuizCount * 10) + ($feynmanGapCount * 6);
+        $hasAnyActivity = ($confusedCount + $wrongQuizCount + $feynmanGapCount) > 0
+            || !empty($lectureIds)
+            || (Schema::hasTable('course_quizzes') && DB::table('course_quizzes')->where('course_id', $courseId)->exists());
+        $readinessScore = $hasAnyActivity ? max(15, min(100, 100 - min(85, $totalPenalty))) : 100;
+        $readinessLabel = match (true) {
+            $confusedCount + $wrongQuizCount + $feynmanGapCount === 0 => 'Kiến thức rất vững vàng',
+            $readinessScore >= 80 => 'Sẵn sàng tốt — rà nhanh vài mục nóng',
+            $readinessScore >= 55 => 'Cần củng cố các lỗ hổng chính',
+            default => 'Ưu tiên ôn kỹ trước khi thi',
+        };
+
+        return response()->json([
+            'course_id' => $courseId,
+            'course_name' => (string) $course->name,
+            'readiness_score' => $readinessScore,
+            'readiness_label' => $readinessLabel,
+            'counts' => [
+                'confused_count' => $confusedCount,
+                'wrong_quiz_count' => $wrongQuizCount,
+                'feynman_gap_count' => $feynmanGapCount,
+                'hotspot_slides_count' => count($slideSignals),
+            ],
+            'lecture_heatmaps' => $lectureHeatmaps,
+            'priority_items' => $priorityItems,
         ]);
     }
 }

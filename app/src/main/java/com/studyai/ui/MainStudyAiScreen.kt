@@ -165,8 +165,11 @@ fun MainStudyAiScreen(
     onCreateStudyNotes: (android.net.Uri, android.net.Uri?, List<Float>) -> Unit = { _, _, _ -> },
     feynmanResult: FeynmanEvalResponseDto? = null,
     isEvaluatingFeynman: Boolean = false,
+    isReplyingFeynmanOral: Boolean = false,
     onEvaluateFeynmanVoice: ((android.net.Uri, Long?, android.net.Uri?) -> Unit)? = null,
+    onReplyFeynmanOral: ((Long, android.net.Uri) -> Unit)? = null,
     onDismissFeynmanResult: (() -> Unit)? = null,
+    examReadiness: com.studyai.data.model.CourseExamReadinessResponseDto? = null,
     courseQuizzes: List<CourseQuizDto> = emptyList(),
     activeQuiz: CourseQuizDto? = null,
     activeQuizPracticeWrongOnly: Boolean = false,
@@ -589,7 +592,9 @@ fun MainStudyAiScreen(
                                 onOpenGeneratedNotes = { selectedTab = StudyAiTab.NOTES },
                                 feynmanResult = feynmanResult,
                                 isEvaluatingFeynman = isEvaluatingFeynman,
+                                isReplyingFeynmanOral = isReplyingFeynmanOral,
                                 onEvaluateFeynmanVoice = onEvaluateFeynmanVoice,
+                                onReplyFeynmanOral = onReplyFeynmanOral,
                                 onDismissFeynmanResult = onDismissFeynmanResult,
                             )
                         }
@@ -601,6 +606,7 @@ fun MainStudyAiScreen(
                                     courseId = selectedCourseId,
                                     courseName = mindmapState.courseName.ifBlank { activeCourseName },
                                 ),
+                                examReadiness = examReadiness,
                                 showSearchBar = showRoadmapSearchBar,
                                 onCloseSearchBar = {
                                     showRoadmapSearchBar = false

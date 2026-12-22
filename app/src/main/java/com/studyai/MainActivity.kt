@@ -93,6 +93,8 @@ class MainActivity : ComponentActivity() {
                     val uploadStatusText by viewModel.uploadStatusText.collectAsState()
                     val feynmanResult by viewModel.feynmanResult.collectAsState()
                     val isEvaluatingFeynman by viewModel.isEvaluatingFeynman.collectAsState()
+                    val isReplyingFeynmanOral by viewModel.isReplyingFeynmanOral.collectAsState()
+                    val examReadiness by viewModel.examReadiness.collectAsState()
                     val courseQuizzes by viewModel.courseQuizzes.collectAsState()
                     val activeQuiz by viewModel.activeQuiz.collectAsState()
                     val activeQuizPracticeWrongOnly by viewModel.activeQuizPracticeWrongOnly.collectAsState()
@@ -145,6 +147,7 @@ class MainActivity : ComponentActivity() {
                             },
                             feynmanResult = feynmanResult,
                             isEvaluatingFeynman = isEvaluatingFeynman,
+                            isReplyingFeynmanOral = isReplyingFeynmanOral,
                             onEvaluateFeynmanVoice = { audioUri, vaultId, slideUri ->
                                 viewModel.evaluateFeynmanVoice(
                                     context = this@MainActivity,
@@ -155,7 +158,16 @@ class MainActivity : ComponentActivity() {
                                     languageMode = selectedLanguageMode,
                                 )
                             },
+                            onReplyFeynmanOral = { sessionId, audioUri ->
+                                viewModel.replyFeynmanOralQuestion(
+                                    context = this@MainActivity,
+                                    sessionId = sessionId,
+                                    audioUri = audioUri,
+                                    languageMode = selectedLanguageMode,
+                                )
+                            },
                             onDismissFeynmanResult = { viewModel.clearFeynmanResult() },
+                            examReadiness = examReadiness,
                             courseQuizzes = courseQuizzes,
                             activeQuiz = activeQuiz,
                             activeQuizPracticeWrongOnly = activeQuizPracticeWrongOnly,

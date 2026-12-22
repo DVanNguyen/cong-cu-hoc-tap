@@ -272,13 +272,28 @@ data class FeynmanCorrectPointDto(
 )
 
 data class FeynmanGapPointDto(
-    @SerializedName("issue_type") val issueType: String = "missing", // "missing" | "misconception"
+    @SerializedName("issue_type") val issueType: String = "missing", // "missing" | "misconception" | "oral_defense"
     val headline: String = "",
     val correction: String = "",
+    @SerializedName("slide_number") val slideNumber: Int? = null,
+    val resolved: Boolean = false,
+)
+
+data class FeynmanOralTurnDto(
+    @SerializedName("turn_number") val turnNumber: Int = 2,
+    @SerializedName("question_asked") val questionAsked: String = "",
+    @SerializedName("student_transcript") val studentTranscript: String = "",
+    @SerializedName("duration_sec") val durationSec: Float = 0f,
+    @SerializedName("answer_score") val answerScore: Int = 0,
+    @SerializedName("verdict_badge") val verdictBadge: String = "",
+    @SerializedName("lecturer_feedback") val lecturerFeedback: String = "",
+    @SerializedName("model_answer_summary") val modelAnswerSummary: String = "",
 )
 
 data class FeynmanEvalResponseDto(
     val status: String = "success",
+    @SerializedName("session_id") val sessionId: Long? = null,
+    @SerializedName("turn_count") val turnCount: Int = 1,
     @SerializedName("document_title") val documentTitle: String = "",
     @SerializedName("student_transcript") val studentTranscript: String = "",
     @SerializedName("duration_sec") val durationSec: Float = 0f,
@@ -289,6 +304,7 @@ data class FeynmanEvalResponseDto(
     @SerializedName("gaps_or_misconceptions") val gapsOrMisconceptions: List<FeynmanGapPointDto> = emptyList(),
     @SerializedName("socratic_question") val socraticQuestion: String = "",
     @SerializedName("socratic_hint_answer") val socraticHintAnswer: String = "",
+    @SerializedName("oral_turns") val oralTurns: List<FeynmanOralTurnDto> = emptyList(),
 )
 
 // ============================================================================
@@ -309,6 +325,7 @@ data class QuizQuestionDto(
     @SerializedName("difficulty_tag") val difficultyTag: String = "core",
     @SerializedName("last_selected_index") val lastSelectedIndex: Int? = null,
     @SerializedName("is_last_correct") val isLastCorrect: Boolean? = null,
+    @SerializedName("wrong_count") val wrongCount: Int = 0,
 )
 
 data class CourseQuizDto(
@@ -348,4 +365,58 @@ data class SubmitQuizResponseDto(
     @SerializedName("total_count") val totalCount: Int = 0,
     @SerializedName("score_percent") val scorePercent: Int = 0,
     @SerializedName("mindmap_updated") val mindmapUpdated: Boolean = false,
+)
+
+// ============================================================================
+// 8. BẢN ĐỒ NHIỆT LỖ HỔNG KIẾN THỨC TRƯỚC KỲ THI (EXAM READINESS HEATMAP)
+// ============================================================================
+data class ExamReadinessCountsDto(
+    @SerializedName("confused_count") val confusedCount: Int = 0,
+    @SerializedName("wrong_quiz_count") val wrongQuizCount: Int = 0,
+    @SerializedName("feynman_gap_count") val feynmanGapCount: Int = 0,
+    @SerializedName("hotspot_slides_count") val hotspotSlidesCount: Int = 0,
+)
+
+data class SlideHeatCellDto(
+    @SerializedName("slide_number") val slideNumber: Int = 1,
+    @SerializedName("heat_score") val heatScore: Int = 0,
+    val level: String = "warning", // "critical" | "warning" | "safe"
+    @SerializedName("signal_count") val signalCount: Int = 1,
+    @SerializedName("timestamp_sec") val timestampSec: Float = 0f,
+    @SerializedName("timestamp_label") val timestampLabel: String = "",
+)
+
+data class LectureHeatmapDto(
+    @SerializedName("lecture_id") val lectureId: Long = 0L,
+    @SerializedName("lecture_title") val lectureTitle: String = "",
+    @SerializedName("critical_count") val criticalCount: Int = 0,
+    @SerializedName("warning_count") val warningCount: Int = 0,
+    @SerializedName("hot_slides") val hotSlides: List<SlideHeatCellDto> = emptyList(),
+)
+
+data class ExamPriorityItemDto(
+    val id: String = "",
+    val rank: Int = 1,
+    @SerializedName("source_type") val sourceType: String = "",
+    val severity: String = "warning", // "critical" | "warning" | "safe"
+    @SerializedName("heat_score") val heatScore: Int = 0,
+    @SerializedName("badge_label") val badgeLabel: String = "",
+    val title: String = "",
+    val detail: String = "",
+    @SerializedName("lecture_id") val lectureId: Long? = null,
+    @SerializedName("lecture_title") val lectureTitle: String = "",
+    @SerializedName("slide_number") val slideNumber: Int = 1,
+    @SerializedName("timestamp_sec") val timestampSec: Float = 0f,
+    @SerializedName("timestamp_label") val timestampLabel: String = "",
+    @SerializedName("quiz_id") val quizId: Long? = null,
+)
+
+data class CourseExamReadinessResponseDto(
+    @SerializedName("course_id") val courseId: Long = 0L,
+    @SerializedName("course_name") val courseName: String = "",
+    @SerializedName("readiness_score") val readinessScore: Int = 100,
+    @SerializedName("readiness_label") val readinessLabel: String = "",
+    val counts: ExamReadinessCountsDto = ExamReadinessCountsDto(),
+    @SerializedName("lecture_heatmaps") val lectureHeatmaps: List<LectureHeatmapDto> = emptyList(),
+    @SerializedName("priority_items") val priorityItems: List<ExamPriorityItemDto> = emptyList(),
 )

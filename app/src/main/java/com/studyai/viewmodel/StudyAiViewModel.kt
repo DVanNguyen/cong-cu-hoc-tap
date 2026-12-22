@@ -146,12 +146,19 @@ class StudyAiViewModel(
     private val _isLookingUpLivingTerm = MutableStateFlow(false)
     val isLookingUpLivingTerm: StateFlow<Boolean> = _isLookingUpLivingTerm.asStateFlow()
 
-    // 7. Feynman Voice Check
+    // 7. Feynman Voice Check (Multi-Turn Oral Exam)
     private val _feynmanResult = MutableStateFlow<FeynmanEvalResponseDto?>(null)
     val feynmanResult: StateFlow<FeynmanEvalResponseDto?> = _feynmanResult.asStateFlow()
 
     private val _isEvaluatingFeynman = MutableStateFlow(false)
     val isEvaluatingFeynman: StateFlow<Boolean> = _isEvaluatingFeynman.asStateFlow()
+
+    private val _isReplyingFeynmanOral = MutableStateFlow(false)
+    val isReplyingFeynmanOral: StateFlow<Boolean> = _isReplyingFeynmanOral.asStateFlow()
+
+    // 7b. Bản đồ nhiệt Lỗ hổng kiến thức trước kỳ thi (Exam Readiness Heatmap)
+    private val _examReadiness = MutableStateFlow<CourseExamReadinessResponseDto?>(null)
+    val examReadiness: StateFlow<CourseExamReadinessResponseDto?> = _examReadiness.asStateFlow()
 
     // 8. Thư mục Đề trắc nghiệm theo môn học (Course Quiz Bank)
     private val _courseQuizzes = MutableStateFlow<List<CourseQuizDto>>(emptyList())
@@ -300,10 +307,11 @@ class StudyAiViewModel(
                     _currentLectureTitle.value = "$courseName • Chưa có bài học"
                 }
 
-                // 3. Mindmap 3 cấp, Kho Từ điển sống, Kho Đề ôn tập
+                // 3. Mindmap 3 cấp, Kho Từ điển sống, Kho Đề ôn tập, Bản đồ nhiệt Lỗ hổng
                 refreshCourseMindmapSuspend(resolvedCourseId)
                 loadSavedLivingEntriesSuspend(resolvedCourseId)
                 loadCourseQuizzesSuspend(resolvedCourseId)
+                loadExamReadinessSuspend(resolvedCourseId)
             } catch (e: Exception) {
                 Log.e(TAG, "loadAllData error", e)
                 if (fallbackLectureId <= 0L || !applyOfflineCacheIfAvailable(fallbackLectureId)) {
@@ -320,6 +328,7 @@ class StudyAiViewModel(
                     if (cachedLiving.isNotEmpty()) _savedLivingEntries.value = cachedLiving
                     val cachedQuizzes = loadCourseQuizzesCache(cId)
                     if (cachedQuizzes.isNotEmpty()) _courseQuizzes.value = cachedQuizzes
+                    loadExamReadinessCache(cId)?.let { _examReadiness.value = it }
                 }
             } finally {
                 _isLoading.value = false
@@ -575,6 +584,8 @@ class StudyAiViewModel(
                     )
                 }
                 persistCurrentInlinePagesToCache()
+                val cId = _selectedCourseId.value
+                if (cId > 0L) loadExamReadinessSuspend(cId)
             } catch (e: Exception) {
                 Log.w(TAG, "toggleConfusedBlock error: ${e.message}")
             }
@@ -1307,6 +1318,9 @@ class StudyAiViewModel(
                     if (slideUri != null && courseId > 0L) {
                         loadSlideVaultSuspend(courseId)
                     }
+                    if (courseId > 0L) {
+                        loadExamReadinessSuspend(courseId)
+                    }
                 } else {
                     val errText = parseApiErrorMessage(runCatching { res.errorBody()?.string() }.getOrNull())
                     _errorMessage.value = "Không thể chấm bài Feynman (${res.code()}): ${errText.take(160)}"
@@ -1320,6 +1334,93 @@ class StudyAiViewModel(
                 _isEvaluatingFeynman.value = false
             }
         }
+    }
+
+    fun replyFeynmanOralQuestion(
+        context: Context,
+        sessionId: Long,
+        audioUri: Uri,
+        languageMode: LectureLanguageMode = _languageMode.value,
+    ) {
+        if (sessionId <= 0L) {
+            _errorMessage.value = "Phiên vấn đáp chưa sẵn sàng. Hãy chấm vòng 1 trước."
+            return
+        }
+        viewModelScope.launch {
+            _isReplyingFeynmanOral.value = true
+            _errorMessage.value = null
+            var tempAudioFile: File? = null
+            try {
+                val (audioPart, tmpAudio) = uriToMultipartPart(context, audioUri, "audio_file")
+                tempAudioFile = tmpAudio
+                val res = apiService.replyFeynmanOralQuestion(
+                    sessionId = sessionId,
+                    audioFile = audioPart,
+                    language = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull()),
+                )
+                if (res.isSuccessful && res.body() != null) {
+                    _feynmanResult.value = res.body()
+                    val cId = _selectedCourseId.value
+                    if (cId > 0L) {
+                        loadExamReadinessSuspend(cId)
+                    }
+                } else {
+                    val errText = parseApiErrorMessage(runCatching { res.errorBody()?.string() }.getOrNull())
+                    _errorMessage.value = "Không thể chấm vòng vấn đáp (${res.code()}): ${errText.take(160)}"
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "replyFeynmanOralQuestion error", e)
+                _errorMessage.value = "Lỗi chấm câu trả lời vấn đáp: ${e.message}"
+            } finally {
+                tempAudioFile?.delete()
+                _isReplyingFeynmanOral.value = false
+            }
+        }
+    }
+
+    // =========================================================================
+    // BẢN ĐỒ NHIỆT LỖ HỔNG KIẾN THỨC TRƯỚC KỲ THI (EXAM READINESS HEATMAP)
+    // =========================================================================
+    private fun examReadinessCacheFile(courseId: Long): File? {
+        val ctx = appContext ?: return null
+        return File(ctx.filesDir, "cache_exam_readiness_${courseId}.json")
+    }
+
+    private fun saveExamReadinessCache(courseId: Long, payload: CourseExamReadinessResponseDto) {
+        val file = examReadinessCacheFile(courseId) ?: return
+        runCatching { file.writeText(gson.toJson(payload)) }
+    }
+
+    private fun loadExamReadinessCache(courseId: Long): CourseExamReadinessResponseDto? {
+        val file = examReadinessCacheFile(courseId) ?: return null
+        if (!file.exists()) return null
+        return runCatching {
+            gson.fromJson(file.readText(), CourseExamReadinessResponseDto::class.java)
+        }.getOrNull()
+    }
+
+    private suspend fun loadExamReadinessSuspend(courseId: Long) {
+        if (courseId <= 0L) {
+            _examReadiness.value = null
+            return
+        }
+        try {
+            val res = apiService.getCourseExamReadiness(courseId)
+            if (res.isSuccessful && res.body() != null) {
+                val body = res.body()!!
+                _examReadiness.value = body
+                saveExamReadinessCache(courseId, body)
+                return
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "loadExamReadinessSuspend error: ${e.message}")
+        }
+        loadExamReadinessCache(courseId)?.let { _examReadiness.value = it }
+    }
+
+    fun refreshExamReadiness(courseId: Long = _selectedCourseId.value) {
+        if (courseId <= 0L) return
+        viewModelScope.launch { loadExamReadinessSuspend(courseId) }
     }
 
     // =========================================================================
@@ -1427,6 +1528,9 @@ class StudyAiViewModel(
                     _activeQuiz.value = result.quiz
                     if (result.mindmapUpdated || result.scorePercent >= 80) {
                         refreshCourseMindmapSuspend(courseId)
+                    }
+                    if (courseId > 0L) {
+                        loadExamReadinessSuspend(courseId)
                     }
                     onResult(result)
                     return@launch

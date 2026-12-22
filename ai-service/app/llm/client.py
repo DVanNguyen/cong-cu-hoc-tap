@@ -3,13 +3,69 @@ import hashlib
 import json
 import logging
 import os
-from typing import Type, TypeVar, Optional, Any, List
+import re
+import threading
+import time
+from typing import Dict, Type, TypeVar, Optional, Any, List
 from pydantic import BaseModel
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
+
+_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWN_UNTIL: Dict[str, float] = {}
+
+
+def is_model_on_cooldown(model_name: str) -> bool:
+    if not model_name:
+        return True
+    with _COOLDOWN_LOCK:
+        until = _MODEL_COOLDOWN_UNTIL.get(model_name, 0.0)
+        if until <= time.monotonic():
+            _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+            return False
+        return True
+
+
+def record_model_error(model_name: str, err: Any) -> Optional[float]:
+    """
+    Ghi nhận lỗi API Gemini để bật circuit breaker tạm thời cho model đang quá tải / hết quota.
+    Trả về số giây nên chờ & thử lại 1 lần nếu là lỗi 429 giới hạn theo phút (RPM), ngược lại trả về None.
+    """
+    msg = str(err or "")
+    upper = msg.upper()
+    now = time.monotonic()
+
+    if "404" in msg or "NOT_FOUND" in upper:
+        with _COOLDOWN_LOCK:
+            _MODEL_COOLDOWN_UNTIL[model_name] = now + 86400.0
+        return None
+
+    if "503" in msg or "UNAVAILABLE" in upper:
+        with _COOLDOWN_LOCK:
+            _MODEL_COOLDOWN_UNTIL[model_name] = now + 45.0
+        return None
+
+    if "429" in msg or "RESOURCE_EXHAUSTED" in upper:
+        if "PERDAY" in upper or "PER_DAY" in upper or "REQUESTSPERDAY" in upper or "GENERATE_CONTENT_FREE_TIER_REQUESTS" in upper and "PERMINUTE" not in upper and "MINUTE" not in upper:
+            with _COOLDOWN_LOCK:
+                _MODEL_COOLDOWN_UNTIL[model_name] = now + 1800.0
+            return None
+        # Lỗi 429 theo phút (RPM): parse số giây chờ, giới hạn gọn trong [4.0, 15.0]s
+        wait_sec = 8.0
+        m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+        if not m:
+            m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", msg, flags=re.IGNORECASE)
+        if m:
+            try:
+                wait_sec = max(4.0, min(15.0, float(m.group(1))))
+            except ValueError:
+                wait_sec = 8.0
+        return wait_sec
+
+    return None
 
 class BaseLLMClient(abc.ABC):
     def __init__(self, cache_dir: str = "cache/llm"):
@@ -84,36 +140,48 @@ class GeminiLLMClient(BaseLLMClient):
         if system_instruction:
             config.system_instruction = system_instruction
 
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=config
-            )
-            raw_text = response.text
-        except Exception as e:
-            logger.warning(f"Gemini model {self.model_name} failed: {e}")
-            # Fallback sang các model thế hệ mới phản hồi nhanh nếu model chính quá tải tạm thời
-            fallback_models = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
-            success = False
-            last_err = e
-            for fb_m in fallback_models:
-                if fb_m == self.model_name:
-                    continue
-                try:
-                    logger.warning(f"Thử model dự phòng: {fb_m}")
-                    res = self.client.models.generate_content(
-                        model=fb_m,
-                        contents=prompt,
-                        config=config
-                    )
-                    raw_text = res.text
-                    success = True
-                    break
-                except Exception as fb_err:
-                    last_err = fb_err
-            if not success:
-                raise last_err
+        candidates = [self.model_name, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
+        ordered: List[str] = []
+        for m in candidates:
+            if m and m not in ordered:
+                ordered.append(m)
+
+        raw_text: Optional[str] = None
+        last_err: Optional[Exception] = None
+
+        for m_name in ordered:
+            if is_model_on_cooldown(m_name):
+                continue
+            try:
+                response = self.client.models.generate_content(
+                    model=m_name,
+                    contents=prompt,
+                    config=config,
+                )
+                raw_text = response.text
+                break
+            except Exception as e:
+                last_err = e
+                retry_wait = record_model_error(m_name, e)
+                if retry_wait is not None and m_name == self.model_name:
+                    logger.warning(f"Gemini RPM 429 on {m_name}; sleeping {retry_wait:.1f}s and retrying once...")
+                    time.sleep(retry_wait)
+                    try:
+                        response = self.client.models.generate_content(
+                            model=m_name,
+                            contents=prompt,
+                            config=config,
+                        )
+                        raw_text = response.text
+                        break
+                    except Exception as retry_err:
+                        last_err = retry_err
+                        with _COOLDOWN_LOCK:
+                            _MODEL_COOLDOWN_UNTIL[m_name] = time.monotonic() + 20.0
+                logger.warning(f"Gemini model {m_name} failed: {last_err}")
+
+        if raw_text is None:
+            raise last_err or RuntimeError("All Gemini models are temporarily unavailable or on cooldown")
 
         # Làm sạch chuỗi json nếu có định dạng markdown
         cleaned = raw_text.strip()

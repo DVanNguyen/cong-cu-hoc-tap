@@ -3,17 +3,62 @@ import json
 import logging
 import os
 import re
+import site
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
+
+def _register_windows_nvidia_dlls() -> None:
+    """Đăng ký các thư mục CUDA/cuBLAS DLL đi kèm gói nvidia-* trong Python Windows trước khi nạp ctranslate2."""
+    if os.name != "nt":
+        return
+    roots: List[str] = []
+    try:
+        roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_sp = site.getusersitepackages()
+        if user_sp:
+            roots.append(user_sp)
+    except Exception:
+        pass
+
+    seen = set()
+    for sp in roots:
+        nv_dir = os.path.join(sp, "nvidia")
+        if not os.path.isdir(nv_dir):
+            continue
+        for sub in os.listdir(nv_dir):
+            bin_dir = os.path.join(nv_dir, sub, "bin")
+            if os.path.isdir(bin_dir) and bin_dir not in seen:
+                seen.add(bin_dir)
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+                if hasattr(os, "add_dll_directory"):
+                    try:
+                        os.add_dll_directory(bin_dir)
+                    except Exception:
+                        pass
+
+
+_register_windows_nvidia_dlls()
+
+import ctranslate2
 import numpy as np
 import scipy.io.wavfile as wavfile
-from faster_whisper import WhisperModel, audio as fw_audio, vad as fw_vad
+from faster_whisper import BatchedInferencePipeline, WhisperModel, audio as fw_audio, vad as fw_vad
 from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.services.slide_extractor import COMMON_EN_UPPER_STOPWORDS
+
+
+def _detect_cuda_available() -> bool:
+    try:
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:
+        return False
 
 logger = logging.getLogger("asr_vad_service")
 
@@ -106,33 +151,72 @@ class SlideAwareASREngine:
         device: Optional[str] = None,
         compute_type: Optional[str] = None,
     ):
-        default_whisper = "small" if (device or os.getenv("WHISPER_DEVICE", "cpu")) == "cpu" else "large-v3-turbo"
+        raw_device = (device or os.getenv("WHISPER_DEVICE", "auto")).strip().lower()
+        if raw_device in {"", "auto"}:
+            self.device = "cuda" if _detect_cuda_available() else "cpu"
+        else:
+            self.device = raw_device
+
+        default_whisper = "medium" if self.device == "cuda" else "small"
+        default_compute = "int8_float16" if self.device == "cuda" else "int8"
+
         self.model_name = model_name_or_path or os.getenv("WHISPER_MODEL", default_whisper)
-        self.device = device or os.getenv("WHISPER_DEVICE", "cpu")
-        self.compute_type = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+        self.compute_type = compute_type or os.getenv("WHISPER_COMPUTE_TYPE", default_compute)
         self.asr_mode = os.getenv("ASR_MODE", settings.ASR_MODE or "hybrid_gemini").strip().lower()
         self.gemini_model = os.getenv("ASR_GEMINI_MODEL", settings.ASR_GEMINI_MODEL or "gemini-3.5-flash-lite").strip()
 
         self._whisper_model: Optional[WhisperModel] = None
+        self._batched_whisper: Optional[BatchedInferencePipeline] = None
         self._whisper_lock = threading.Lock()
         self._gemini_client = None
         self._gemini_lock = threading.Lock()
+        logger.info(
+            f"Initialized SlideAwareASREngine: whisper={self.model_name} device={self.device} "
+            f"compute={self.compute_type} asr_mode={self.asr_mode}"
+        )
 
     def _get_whisper_model(self) -> WhisperModel:
         if self._whisper_model is None:
             with self._whisper_lock:
                 if self._whisper_model is None:
                     cpu_threads = max(4, (os.cpu_count() or 8) - 2)
-                    logger.info(
-                        f"Lazy-loading Faster-Whisper model={self.model_name}, device={self.device}, threads={cpu_threads}"
-                    )
-                    self._whisper_model = WhisperModel(
-                        self.model_name,
-                        device=self.device,
-                        compute_type=self.compute_type,
-                        cpu_threads=cpu_threads if self.device == "cpu" else 0,
-                    )
+                    attempts = [(self.model_name, self.device, self.compute_type)]
+                    if self.device == "cuda" and self.model_name != "small":
+                        attempts.append(("small", "cuda", "int8_float16"))
+                    if self.device == "cuda":
+                        attempts.append(("small", "cpu", "int8"))
+
+                    last_err: Optional[Exception] = None
+                    for m_name, dev, comp in attempts:
+                        try:
+                            logger.info(
+                                f"Lazy-loading Faster-Whisper model={m_name}, device={dev}, compute={comp}, threads={cpu_threads}"
+                            )
+                            self._whisper_model = WhisperModel(
+                                m_name,
+                                device=dev,
+                                compute_type=comp,
+                                cpu_threads=cpu_threads if dev == "cpu" else 0,
+                            )
+                            self.model_name = m_name
+                            self.device = dev
+                            self.compute_type = comp
+                            self._batched_whisper = (
+                                BatchedInferencePipeline(model=self._whisper_model)
+                                if dev == "cuda"
+                                else None
+                            )
+                            break
+                        except Exception as err:
+                            last_err = err
+                            logger.warning(f"Failed loading Faster-Whisper ({m_name}/{dev}/{comp}): {err}")
+                    if self._whisper_model is None:
+                        raise RuntimeError(f"Could not initialize Faster-Whisper: {last_err}")
         return self._whisper_model
+
+    def _get_batched_whisper(self) -> Optional[BatchedInferencePipeline]:
+        self._get_whisper_model()
+        return self._batched_whisper
 
     def _get_gemini_client(self):
         if not settings.GEMINI_API_KEY:
@@ -365,6 +449,8 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
             response_schema=_GeminiASRWindowResponse,
         )
 
+        from app.llm.client import is_model_on_cooldown, record_model_error
+
         candidate_models = [
             self.gemini_model,
             "gemini-3.5-flash-lite",
@@ -379,6 +465,8 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
             if not m_name or m_name in tried:
                 continue
             tried.add(m_name)
+            if is_model_on_cooldown(m_name):
+                continue
             try:
                 resp = client.models.generate_content(
                     model=m_name,
@@ -395,6 +483,7 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
                 break
             except Exception as err:
                 last_err = err
+                record_model_error(m_name, err)
                 logger.warning(f"Gemini ASR model {m_name} failed on window: {err}")
 
         if parsed_resp is None:
@@ -524,23 +613,43 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
         )
 
         whisper = self._get_whisper_model()
-        segments_iter, info = whisper.transcribe(
-            audio_input,
-            language=normalized_lang,
-            task="transcribe",
-            initial_prompt=bias["initial_prompt"],
-            vad_filter=use_vad,
-            vad_parameters=dict(
-                threshold=0.30,
-                min_speech_duration_ms=200,
-                max_speech_duration_s=18,
-                min_silence_duration_ms=450,
-                speech_pad_ms=320,
-            ),
-            condition_on_previous_text=False,
-            beam_size=5,
-            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+        batched = self._get_batched_whisper() if self.device == "cuda" else None
+        vad_opts = dict(
+            threshold=0.30,
+            min_speech_duration_ms=200,
+            max_speech_duration_s=18,
+            min_silence_duration_ms=420,
+            speech_pad_ms=300,
         )
+        used_batched = False
+        if batched is not None:
+            try:
+                segments_iter, info = batched.transcribe(
+                    audio_input,
+                    language=normalized_lang,
+                    task="transcribe",
+                    initial_prompt=bias["initial_prompt"],
+                    batch_size=8,
+                    vad_filter=use_vad,
+                    vad_parameters=vad_opts,
+                    beam_size=5,
+                )
+                used_batched = True
+            except Exception as b_err:
+                logger.warning(f"Batched CUDA Whisper failed ({b_err}); falling back to standard transcribe")
+
+        if not used_batched:
+            segments_iter, info = whisper.transcribe(
+                audio_input,
+                language=normalized_lang,
+                task="transcribe",
+                initial_prompt=bias["initial_prompt"],
+                vad_filter=use_vad,
+                vad_parameters=vad_opts,
+                condition_on_previous_text=False,
+                beam_size=5,
+                temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+            )
 
         detected_lang = getattr(info, "language", normalized_lang or "unknown")
         lang_prob = round(float(getattr(info, "language_probability", 1.0)), 4)
@@ -583,7 +692,7 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
             "detected_language": detected_lang,
             "language_probability": lang_prob,
             "duration_sec": round(float(getattr(info, "duration", duration_hint_sec)), 2),
-            "model_name": f"faster-whisper/{self.model_name}",
+            "model_name": f"faster-whisper/{self.model_name} ({self.device}{'+batched' if used_batched else ''})",
         }
         return output_segments, metadata
 
@@ -654,11 +763,21 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
         else:
             speech_ts = [{"start": 0, "end": len(wav)}]
 
+        # Với bài giảng dài (> 8 phút) khi máy có GPU CUDA: chạy thẳng RTX 3050 Batched Faster-Whisper medium
+        # (~39x-66x realtime, 0 tốn quota Gemini RPM -> dành toàn bộ quota cho bước tổng hợp ghi chú 3 tầng).
+        use_local_gpu_for_long_audio = (duration_sec > 480.0 and self.device == "cuda")
+
         can_use_gemini = (
-            self.asr_mode != "whisper_only"
+            not use_local_gpu_for_long_audio
+            and self.asr_mode != "whisper_only"
             and settings.LLM_PROVIDER.lower() != "mock"
             and bool(settings.GEMINI_API_KEY)
         )
+        if use_local_gpu_for_long_audio:
+            logger.info(
+                f"Long audio ({duration_sec:.1f}s > 480s) + CUDA available -> routing directly to RTX GPU "
+                f"Faster-Whisper ({self.model_name}/{self.compute_type} batched) to preserve Gemini quota."
+            )
 
         if can_use_gemini:
             try:

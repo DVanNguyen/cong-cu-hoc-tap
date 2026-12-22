@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import logging
 import re
 import uuid
@@ -224,12 +226,35 @@ def _filter_garbled_lines_fallback(lines: List[str]) -> List[str]:
         weird = sum(1 for c in s if c in "<>;:@^_`~#$*)=+/")
         if weird >= 3 and weird >= alpha * 0.3:
             continue
+        # Loại bỏ chuỗi dài không có dấu cách bị dịch bảng ký tự (VD: "ªTPVSDFVOLOPXO...")
+        skip_caesar = False
+        for tok in s.split():
+            if len(tok) >= 32 and not tok.lower().startswith(("http://", "https://", "www.")):
+                upper_or_punct = sum(1 for ch in tok if ch.isupper() or (not ch.isalnum()))
+                if upper_or_punct / float(len(tok)) >= 0.60:
+                    skip_caesar = True
+                    break
+        if skip_caesar:
+            continue
         cleaned_out.append(s)
     return cleaned_out or ["[Trang chứa hình ảnh / font nhúng đặc biệt]"]
 
 
 def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -> List[str]:
     from google.genai import types
+    from app.llm.client import is_model_on_cooldown, record_model_error
+
+    # SHA-256 disk cache: cùng 1 trang PDF upload lại tốn 0.00s và 0 quota Gemini!
+    cache_dir = Path(__file__).resolve().parents[2] / "cache" / "pdf_ocr"
+    img_hash = hashlib.sha256(jpeg_bytes).hexdigest()
+    cache_file = cache_dir / f"{img_hash}.json"
+    if cache_file.exists():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return [str(x) for x in cached if str(x).strip()]
+        except Exception:
+            pass
 
     prompt = (
         "Extract all readable text lines from this lecture slide image in reading order "
@@ -240,6 +265,8 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
     candidate_models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
     last_err: Optional[Exception] = None
     for m_name in candidate_models:
+        if is_model_on_cooldown(m_name):
+            continue
         try:
             resp = client.models.generate_content(
                 model=m_name,
@@ -262,9 +289,15 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
                     continue
                 lines.append(s)
             if lines:
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_text(json.dumps(lines, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
                 return lines
         except Exception as err:
             last_err = err
+            record_model_error(m_name, err)
             logger.warning(f"Gemini Vision OCR failed on page {page_num} with {m_name}: {err}")
 
     if last_err:

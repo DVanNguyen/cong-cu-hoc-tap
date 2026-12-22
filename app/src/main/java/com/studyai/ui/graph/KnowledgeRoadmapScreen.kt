@@ -54,7 +54,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.Quiz
+import androidx.compose.material.icons.filled.Verified
+import com.studyai.data.model.CourseExamReadinessResponseDto
 import com.studyai.data.model.CourseQuizDto
+import com.studyai.data.model.ExamPriorityItemDto
+import com.studyai.data.model.LectureHeatmapDto
 import com.studyai.ui.quiz.CourseQuizBankSection
 import com.studyai.ui.roadmap.CourseMindmapCard
 import com.studyai.ui.roadmap.CourseMindmapUiState
@@ -71,15 +80,17 @@ enum class RoadmapViewMode {
     MINDMAP,
     LAYERED,
     QUIZZES,
+    HEATMAP,
 }
 
 /**
- * Màn hình 3: Lộ Trình, Mindmap Kiến Thức & Thư Mục Đề Ôn Tập Theo Môn Học.
+ * Màn hình 3: Lộ Trình, Mindmap Kiến Thức, Đề Ôn Tập & Bản Đồ Nhiệt Lỗ Hổng Theo Môn Học.
  */
 @Composable
 fun KnowledgeRoadmapScreen(
     courseTitle: String = "Môn học",
     mindmapState: CourseMindmapUiState = CourseMindmapUiState(courseId = 1L, courseName = courseTitle),
+    examReadiness: CourseExamReadinessResponseDto? = null,
     showSearchBar: Boolean = false,
     onCloseSearchBar: () -> Unit = {},
     onSearchQueryChange: (String) -> Unit = {},
@@ -188,7 +199,7 @@ fun KnowledgeRoadmapScreen(
             )
         }
 
-        // Hàng 2: Segmented Control 3 chế độ (Mindmap | Phân tầng | Đề ôn (N))
+        // Hàng 2: Segmented Control 4 chế độ (Mindmap | Phân tầng | Đề ôn | Lỗ hổng)
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = surfaceSubtle,
@@ -198,7 +209,7 @@ fun KnowledgeRoadmapScreen(
         ) {
             Row(
                 modifier = Modifier.padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 RoadmapModeSegmentButton(
                     text = "Mindmap",
@@ -215,17 +226,25 @@ fun KnowledgeRoadmapScreen(
                     modifier = Modifier.weight(1f),
                 )
                 RoadmapModeSegmentButton(
-                    text = if (courseQuizzes.isNotEmpty()) "Đề ôn (${courseQuizzes.size})" else "Đề ôn",
+                    text = if (courseQuizzes.isNotEmpty()) "Đề (${courseQuizzes.size})" else "Đề ôn",
                     selected = viewMode == RoadmapViewMode.QUIZZES,
                     primaryTextColor = primaryText,
                     onClick = { setViewMode(RoadmapViewMode.QUIZZES) },
+                    modifier = Modifier.weight(1f),
+                )
+                val hotCount = examReadiness?.priorityItems?.size ?: 0
+                RoadmapModeSegmentButton(
+                    text = if (hotCount > 0) "Nhiệt ($hotCount)" else "Lỗ hổng",
+                    selected = viewMode == RoadmapViewMode.HEATMAP,
+                    primaryTextColor = primaryText,
+                    onClick = { setViewMode(RoadmapViewMode.HEATMAP) },
                     modifier = Modifier.weight(1f),
                 )
             }
         }
 
         // Hàng 3: 3 chip lọc gọn (chỉ hiển thị cho Mindmap & Phân tầng)
-        if (viewMode != RoadmapViewMode.QUIZZES) {
+        if (viewMode == RoadmapViewMode.MINDMAP || viewMode == RoadmapViewMode.LAYERED) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -266,7 +285,17 @@ fun KnowledgeRoadmapScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (viewMode == RoadmapViewMode.QUIZZES) {
+            if (viewMode == RoadmapViewMode.HEATMAP) {
+                item(key = "exam_readiness_heatmap_section") {
+                    ExamReadinessHeatmapSection(
+                        courseName = mindmapState.courseName.ifBlank { courseTitle },
+                        readiness = examReadiness,
+                        courseQuizzes = courseQuizzes,
+                        onNavigateToLectureSlide = onNavigateToLectureSlide,
+                        onOpenQuizWrongOnly = { quiz -> onOpenQuiz(quiz, true) },
+                    )
+                }
+            } else if (viewMode == RoadmapViewMode.QUIZZES) {
                 item(key = "course_quiz_bank_section") {
                     CourseQuizBankSection(
                         courseName = mindmapState.courseName.ifBlank { courseTitle },
@@ -316,6 +345,53 @@ fun KnowledgeRoadmapScreen(
                     }
                 }
             } else if (viewMode == RoadmapViewMode.MINDMAP) {
+                val hotCount = examReadiness?.priorityItems?.size ?: 0
+                if (hotCount > 0) {
+                    item(key = "mindmap_heatmap_banner") {
+                        val semantics = StudyAiExtras.colors
+                        Surface(
+                            onClick = { setViewMode(RoadmapViewMode.HEATMAP) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = semantics.roseSoft,
+                            border = BorderStroke(1.dp, StudyAiPalette.Rose.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.LocalFireDepartment,
+                                        contentDescription = null,
+                                        tint = semantics.roseText,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = "$hotCount mục cần đọc lại trước khi thi",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = semantics.roseText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "Xem bản đồ nhiệt →",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = semantics.roseText,
+                                )
+                            }
+                        }
+                    }
+                }
                 item(key = "mindmap_canvas_card") {
                     CourseMindmapCard(
                         courseName = mindmapState.courseName.ifBlank { courseTitle },
@@ -709,6 +785,481 @@ fun MindmapNodeDetailSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ExamReadinessHeatmapSection(
+    courseName: String,
+    readiness: CourseExamReadinessResponseDto?,
+    courseQuizzes: List<CourseQuizDto>,
+    onNavigateToLectureSlide: (lectureId: Int, slideNo: Int, timestampSec: Float) -> Unit,
+    onOpenQuizWrongOnly: (CourseQuizDto) -> Unit,
+) {
+    val semantics = StudyAiExtras.colors
+    var showAllPriorities by remember { mutableStateOf(false) }
+
+    val score = (readiness?.readinessScore ?: 100).coerceIn(0, 100)
+    val counts = readiness?.counts
+    val totalSignals = (counts?.confusedCount ?: 0) + (counts?.wrongQuizCount ?: 0) + (counts?.feynmanGapCount ?: 0)
+    val priorityItems = readiness?.priorityItems.orEmpty()
+    val visibleItems = if (showAllPriorities) priorityItems else priorityItems.take(5)
+    val lectureHeatmaps = readiness?.lectureHeatmaps.orEmpty()
+
+    val (scoreBg, scoreFg, scoreAccent) = when {
+        totalSignals == 0 || score >= 80 -> Triple(semantics.tealSoft, semantics.tealText, StudyAiPalette.Teal)
+        score >= 55 -> Triple(semantics.amberSoft, semantics.amberText, StudyAiPalette.Amber)
+        else -> Triple(semantics.roseSoft, semantics.roseText, StudyAiPalette.Rose)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        // 1. Thẻ tổng quan độ sẵn sàng thi
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Sẵn sàng trước kỳ thi",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = readiness?.readinessLabel?.ifBlank { courseName } ?: courseName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scoreFg,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = scoreBg,
+                        border = BorderStroke(1.dp, scoreAccent.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = "$score%",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = scoreFg,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+
+                LinearProgressIndicator(
+                    progress = { score / 100f },
+                    color = scoreAccent,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HeatStatPill(
+                        label = "Chưa hiểu",
+                        value = "${counts?.confusedCount ?: 0}",
+                        bg = semantics.amberSoft,
+                        fg = semantics.amberText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HeatStatPill(
+                        label = "Quiz sai",
+                        value = "${counts?.wrongQuizCount ?: 0}",
+                        bg = semantics.roseSoft,
+                        fg = semantics.roseText,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HeatStatPill(
+                        label = "Sót Feynman",
+                        value = "${counts?.feynmanGapCount ?: 0}",
+                        bg = semantics.primarySoft,
+                        fg = semantics.primaryText,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        if (priorityItems.isEmpty() && lectureHeatmaps.isEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Verified,
+                        contentDescription = null,
+                        tint = semantics.tealText,
+                        modifier = Modifier.size(30.dp),
+                    )
+                    Text(
+                        text = "Chưa phát hiện lỗ hổng nào",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        text = "Khi bạn gắn cờ Chưa hiểu trên vở ghi, làm sai câu Quiz hoặc tự giảng Feynman còn sót ý, bản đồ nhiệt sẽ tự gom về đây.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        } else {
+            // 2. Bản đồ nhiệt theo từng bài giảng (ô màu Tr.N bấm 1 chạm nhảy thẳng)
+            if (lectureHeatmaps.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Bản đồ nhiệt theo trang bài giảng",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Chạm vào bất kỳ trang nào để mở đúng ghi chú & mốc giảng",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        lectureHeatmaps.forEach { lecMap ->
+                            LectureHeatmapBlock(
+                                lectureHeatmap = lecMap,
+                                onNavigateToLectureSlide = onNavigateToLectureSlide,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Top 5 mục "Cần đọc lại trước khi thi"
+            if (priorityItems.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Top ${minOf(5, priorityItems.size)} mục cần đọc lại trước khi thi",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (priorityItems.size > 5) {
+                            androidx.compose.material3.TextButton(
+                                onClick = { showAllPriorities = !showAllPriorities },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = if (showAllPriorities) "Thu gọn" else "Xem tất cả (${priorityItems.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semantics.primaryText,
+                                )
+                            }
+                        }
+                    }
+
+                    visibleItems.forEach { item ->
+                        ExamPriorityCard(
+                            item = item,
+                            linkedQuiz = item.quizId?.let { qId -> courseQuizzes.find { it.id == qId } },
+                            onJumpClick = {
+                                val lecId = (item.lectureId ?: 0L).toInt()
+                                if (lecId > 0) {
+                                    onNavigateToLectureSlide(lecId, item.slideNumber.coerceAtLeast(1), item.timestampSec)
+                                }
+                            },
+                            onPracticeWrongQuiz = { quiz -> onOpenQuizWrongOnly(quiz) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HeatStatPill(
+    label: String,
+    value: String,
+    bg: Color,
+    fg: Color,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = bg,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = value,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = fg,
+            )
+            Text(
+                text = label,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LectureHeatmapBlock(
+    lectureHeatmap: LectureHeatmapDto,
+    onNavigateToLectureSlide: (lectureId: Int, slideNo: Int, timestampSec: Float) -> Unit,
+) {
+    val semantics = StudyAiExtras.colors
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = lectureHeatmap.lectureTitle,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (lectureHeatmap.criticalCount > 0) {
+                Text(
+                    text = "${lectureHeatmap.criticalCount} nóng",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantics.roseText,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            lectureHeatmap.hotSlides.forEach { cell ->
+                val (bg, fg, border) = when (cell.level) {
+                    "critical" -> Triple(semantics.roseSoft, semantics.roseText, StudyAiPalette.Rose)
+                    "warning" -> Triple(semantics.amberSoft, semantics.amberText, StudyAiPalette.Amber)
+                    else -> Triple(semantics.tealSoft, semantics.tealText, StudyAiPalette.Teal)
+                }
+                Surface(
+                    onClick = {
+                        onNavigateToLectureSlide(
+                            lectureHeatmap.lectureId.toInt(),
+                            cell.slideNumber.coerceAtLeast(1),
+                            cell.timestampSec,
+                        )
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    color = bg,
+                    border = BorderStroke(1.dp, border.copy(alpha = 0.6f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Tr.${cell.slideNumber}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = fg,
+                        )
+                        if (cell.signalCount > 1) {
+                            Text(
+                                text = "×${cell.signalCount}",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                color = fg.copy(alpha = 0.85f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExamPriorityCard(
+    item: ExamPriorityItemDto,
+    linkedQuiz: CourseQuizDto?,
+    onJumpClick: () -> Unit,
+    onPracticeWrongQuiz: (CourseQuizDto) -> Unit,
+) {
+    val semantics = StudyAiExtras.colors
+    val (bg, fg, border) = when (item.severity) {
+        "critical" -> Triple(semantics.roseSoft, semantics.roseText, StudyAiPalette.Rose)
+        "warning" -> Triple(semantics.amberSoft, semantics.amberText, StudyAiPalette.Amber)
+        else -> Triple(semantics.tealSoft, semantics.tealText, StudyAiPalette.Teal)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, border.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Surface(shape = RoundedCornerShape(6.dp), color = bg) {
+                        Text(
+                            text = "#${item.rank}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = fg,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(6.dp), color = bg) {
+                        Text(
+                            text = item.badgeLabel,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = fg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = "${item.heatScore}°",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = fg,
+                )
+            }
+
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            if (item.detail.isNotBlank()) {
+                Text(
+                    text = item.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = onJumpClick,
+                    enabled = (item.lectureId ?: 0L) > 0L,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = Color.White,
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 42.dp),
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    val jumpLabel = buildString {
+                        append("Mở Trang ${item.slideNumber}")
+                        if (item.timestampLabel.isNotBlank()) append(" • ${item.timestampLabel}")
+                    }
+                    Text(
+                        text = jumpLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                if (linkedQuiz != null) {
+                    OutlinedButton(
+                        onClick = { onPracticeWrongQuiz(linkedQuiz) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.heightIn(min = 42.dp),
+                    ) {
+                        Icon(Icons.Default.Quiz, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Luyện lại", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun RoadmapModeSegmentButton(
     text: String,
@@ -723,13 +1274,14 @@ private fun RoadmapModeSegmentButton(
         color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
         modifier = modifier.height(38.dp),
     ) {
-        Box(contentAlignment = Alignment.Center) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 2.dp)) {
             Text(
                 text = text,
-                fontSize = 13.sp,
+                fontSize = 11.5.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

@@ -48,8 +48,10 @@ Route::prefix('v1')->group(function () {
     Route::patch('living-dictionary/entries/{entryId}/toggle-mastery', [StudyAiUnifiedController::class, 'toggleLivingEntryMastery']);
     Route::delete('living-dictionary/entries/{entryId}', [StudyAiUnifiedController::class, 'deleteLivingEntry']);
 
-    // 7. Feynman Voice Check & Kho Đề Trắc Nghiệm Ôn Tập
+    // 7. Feynman Voice Check (Multi-turn Oral Exam), Kho Đề Trắc Nghiệm & Bản đồ nhiệt Lỗ hổng
     Route::post('feynman/evaluate', [StudyAiUnifiedController::class, 'evaluateFeynmanVoice']);
+    Route::post('feynman/sessions/{sessionId}/reply', [StudyAiUnifiedController::class, 'replyFeynmanOralQuestion']);
+    Route::get('courses/{courseId}/exam-readiness', [StudyAiUnifiedController::class, 'getCourseExamReadiness']);
     Route::post('lectures/{lectureId}/quizzes/generate', [StudyAiUnifiedController::class, 'generateLectureQuiz']);
     Route::get('courses/{courseId}/quizzes', [StudyAiUnifiedController::class, 'getCourseQuizzes']);
     Route::get('quizzes/{quizId}', [StudyAiUnifiedController::class, 'getQuizDetail']);
