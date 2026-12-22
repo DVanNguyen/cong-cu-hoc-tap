@@ -1373,12 +1373,16 @@ class StudyAiUnifiedController extends Controller
             'lecture_id' => 'nullable|integer',
             'slide_file' => 'nullable|file|max:102400',
             'language' => 'nullable|string|max:12',
+            'focus_start_page' => 'nullable|integer|min:1',
+            'focus_end_page' => 'nullable|integer|min:1',
         ]);
 
         $courseId = !empty($validated['course_id']) ? (int) $validated['course_id'] : null;
         $vaultSlideId = !empty($validated['vault_slide_id']) ? (int) $validated['vault_slide_id'] : null;
         $lectureId = !empty($validated['lecture_id']) ? (int) $validated['lecture_id'] : null;
         $language = $validated['language'] ?? 'auto';
+        $focusStartPage = !empty($validated['focus_start_page']) ? (int) $validated['focus_start_page'] : null;
+        $focusEndPage = !empty($validated['focus_end_page']) ? (int) $validated['focus_end_page'] : null;
 
         $courseTitle = 'Đại học';
         if ($courseId) {
@@ -1499,14 +1503,22 @@ class StudyAiUnifiedController extends Controller
         }
 
         try {
+            $postFields = [
+                'document_text' => $documentText,
+                'document_title' => $documentTitle,
+                'course_title' => $courseTitle,
+                'language' => $language,
+            ];
+            if ($focusStartPage !== null) {
+                $postFields['focus_start_page'] = (string) $focusStartPage;
+            }
+            if ($focusEndPage !== null) {
+                $postFields['focus_end_page'] = (string) $focusEndPage;
+            }
+
             $resp = Http::timeout(480)
                 ->attach('audio_file', fopen($audioFile->getRealPath(), 'r'), $origAudioName)
-                ->post("{$aiApiPrefix}/pipeline/feynman-voice-check", [
-                    'document_text' => $documentText,
-                    'document_title' => $documentTitle,
-                    'course_title' => $courseTitle,
-                    'language' => $language,
-                ]);
+                ->post("{$aiApiPrefix}/pipeline/feynman-voice-check", $postFields);
 
             if (!$resp->successful()) {
                 return response()->json([
@@ -1518,6 +1530,21 @@ class StudyAiUnifiedController extends Controller
             $data = $resp->json();
             $data['document_title'] = $documentTitle;
 
+            $coveredExcerpt = trim((string) ($data['covered_document_excerpt'] ?? ''));
+            unset($data['covered_document_excerpt']);
+
+            $coveredSlides = array_values(array_map('intval', is_array($data['covered_slides'] ?? null) ? $data['covered_slides'] : []));
+            $totalSlides = max(1, (int) ($data['total_slides'] ?? max(1, count($coveredSlides))));
+            $coveragePercent = max(0, min(100, (int) ($data['coverage_percent'] ?? 100)));
+            $scopeMode = (string) ($data['scope_mode'] ?? 'auto');
+            $uncoveredHint = (string) ($data['uncovered_hint'] ?? '');
+
+            $data['covered_slides'] = $coveredSlides;
+            $data['total_slides'] = $totalSlides;
+            $data['coverage_percent'] = $coveragePercent;
+            $data['scope_mode'] = $scopeMode;
+            $data['uncovered_hint'] = $uncoveredHint;
+
             $rawGaps = is_array($data['gaps_or_misconceptions'] ?? null) ? $data['gaps_or_misconceptions'] : [];
             $normalizedGaps = [];
             foreach ($rawGaps as $g) {
@@ -1525,7 +1552,7 @@ class StudyAiUnifiedController extends Controller
                 $correction = trim((string) ($g['correction'] ?? ''));
                 $slideNo = !empty($g['slide_number']) && (int) $g['slide_number'] > 0
                     ? (int) $g['slide_number']
-                    : $this->inferSlideNumberFromDocumentText("{$headline} {$correction}", $documentText);
+                    : $this->inferSlideNumberFromDocumentText("{$headline} {$correction}", $coveredExcerpt !== '' ? $coveredExcerpt : $documentText);
                 $normalizedGaps[] = [
                     'issue_type' => (string) ($g['issue_type'] ?? 'missing'),
                     'headline' => $headline,
@@ -1546,6 +1573,11 @@ class StudyAiUnifiedController extends Controller
                         'verdict_title' => (string) ($data['verdict_title'] ?? ''),
                         'overall_feedback' => (string) ($data['overall_feedback'] ?? ''),
                         'correct_points' => is_array($data['correct_points'] ?? null) ? $data['correct_points'] : [],
+                        'covered_slides' => $coveredSlides,
+                        'total_slides' => $totalSlides,
+                        'coverage_percent' => $coveragePercent,
+                        'scope_mode' => $scopeMode,
+                        'uncovered_hint' => $uncoveredHint,
                     ],
                     'followups' => [],
                 ];
@@ -1555,7 +1587,7 @@ class StudyAiUnifiedController extends Controller
                         'lecture_id' => $linkedLectureId,
                         'vault_slide_id' => $vaultSlideId,
                         'document_title' => mb_substr($documentTitle, 0, 250),
-                        'document_excerpt' => mb_substr($documentText, 0, 16000),
+                        'document_excerpt' => mb_substr($coveredExcerpt !== '' ? $coveredExcerpt : $documentText, 0, 16000),
                         'mastery_score' => max(0, min(100, (int) ($data['mastery_score'] ?? 0))),
                         'turn_count' => 1,
                         'gaps_json' => json_encode($normalizedGaps, JSON_UNESCAPED_UNICODE),
@@ -1749,6 +1781,11 @@ class StudyAiUnifiedController extends Controller
                 'socratic_question' => $nextQ,
                 'socratic_hint_answer' => $nextHint,
                 'oral_turns' => $followups,
+                'covered_slides' => is_array($round1['covered_slides'] ?? null) ? $round1['covered_slides'] : [],
+                'total_slides' => (int) ($round1['total_slides'] ?? 0),
+                'coverage_percent' => (int) ($round1['coverage_percent'] ?? 100),
+                'scope_mode' => (string) ($round1['scope_mode'] ?? 'auto'),
+                'uncovered_hint' => (string) ($round1['uncovered_hint'] ?? ''),
             ]);
         } catch (\Throwable $e) {
             Log::error('replyFeynmanOralQuestion error: ' . $e->getMessage());

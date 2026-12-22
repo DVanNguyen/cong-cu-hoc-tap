@@ -144,6 +144,8 @@ interface StudyAiApiService {
         @Part("lecture_id") lectureId: RequestBody? = null,
         @Part slideFile: MultipartBody.Part? = null,
         @Part("language") language: RequestBody? = null,
+        @Part("focus_start_page") focusStartPage: RequestBody? = null,
+        @Part("focus_end_page") focusEndPage: RequestBody? = null,
     ): Response<FeynmanEvalResponseDto>
 
     @Multipart

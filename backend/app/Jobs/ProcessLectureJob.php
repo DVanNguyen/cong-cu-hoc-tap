@@ -62,6 +62,51 @@ class ProcessLectureJob implements ShouldQueue
         return 1;
     }
 
+    private function classifySlideBlockKind(string $text, int $blockIndex): string
+    {
+        $s = trim($text);
+        if ($s === '' || str_starts_with($s, '[Hình minh họa]')) {
+            return 'bullet';
+        }
+        $hasUrl = (bool) preg_match('/https?:\/\/\S+|www\.\S+/i', $s);
+        $isFirst = ($blockIndex === 1);
+
+        if (!$hasUrl || str_contains($s, "\n")) {
+            $isTsql = (bool) preg_match(
+                '/^(?:ví\s+dụ\s*:\s*)?(?:DECLARE\s+@|SET\s+@\w+|SELECT\s+(?:@|TOP\s+\d+|\*|\w+\s+FROM\b|\w+\s*,)|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|PROC|PROCEDURE|FUNCTION|VIEW|TRIGGER|INDEX|DATABASE)\b|ALTER\s+TABLE\b|DROP\s+TABLE\b|BEGIN(?:\s+TRAN|\s+TRANSACTION|\s+TRY|\s+CATCH)?\s*;?$|END(?:\s+TRY|\s+CATCH)?\s*;?$|PRINT\s+(?:@|N\'|\'|\w+\())/iu',
+                $s
+            );
+            $isProg = (bool) preg_match(
+                '/^(?:#include\b|using\s+namespace\b|def\s+\w+\s*\(|class\s+\w+\s*[:\{\(]|import\s+[a-zA-Z_][\w\.]*$|from\s+[a-zA-Z_][\w\.]*\s+import\b|(?:if|while|for|switch)\s*\(|else\s*(?:\{|if\s*\(|return\b|:)|return\s+[^;]+;|[a-zA-Z_]\w*\s*\([^)]*\)\s*;|\}\s*\w*\s*;?$)/i',
+                $s
+            );
+            $wordCount = count(preg_split('/\s+/', $s, -1, PREG_SPLIT_NO_EMPTY));
+            $hasCodeEnding = str_ends_with($s, ';') || str_ends_with($s, '{') || str_ends_with($s, '}');
+            $hasCodeOp = (bool) preg_match('/(?:==|!=|<=|>=|\+=|-=|\+\+|--|->|&&|\|\|)/', $s);
+            if ($isTsql || $isProg || ($hasCodeEnding && $hasCodeOp && $wordCount < 12)) {
+                return 'code';
+            }
+        }
+
+        if (!$hasUrl) {
+            $hasMathSym = (bool) preg_match('/[∑∫√±≤≥≠≈∞∂∇∈∉⊂⊆×÷]/u', $s);
+            $hasMathFunc = (bool) preg_match('/\b(?:lim|log|ln|sin|cos|tan|argmax|argmin|max|min|sup|inf)\s*(?:_|\(|\^)|\b[fghpP]\([A-Za-z0-9,\|\s]+\)\s*=/u', $s);
+            $weirdCount = preg_match_all('/[<>;:@^_`~#$*)]/', $s);
+            $wordCount = count(preg_split('/\s+/', $s, -1, PREG_SPLIT_NO_EMPTY));
+            $isGarbled = ($weirdCount >= 4 && $wordCount <= 5 && !$hasMathSym);
+            if (!$isGarbled) {
+                $hasEqMath = str_contains($s, '=') && $wordCount <= 14 && (bool) preg_match('/(?:[+\-*\/^²³Δπλθσαβ]|_[0-9a-zA-Z]|\([xi0-9,\+\-]+\)|\b[a-zA-ZΔ]\s*=)/u', $s);
+                if ($hasMathSym || $hasMathFunc || $hasEqMath) {
+                    if (!($isFirst && mb_strlen($s) < 60 && !str_contains($s, '='))) {
+                        return 'formula';
+                    }
+                }
+            }
+        }
+
+        return ($isFirst && mb_strlen($s) < 95) ? 'heading' : 'bullet';
+    }
+
     public function handle(): void
     {
         $lecture = DB::table('lectures')->where('id', $this->lectureId)->first();
@@ -182,7 +227,7 @@ class ProcessLectureJob implements ShouldQueue
                             'slide_page' => $slideNumber,
                             'block_index' => $blockIndex,
                             'block_id' => $blockId,
-                            'kind' => ($blockIndex === 1 && strlen((string) $bText) < 80) ? 'heading' : 'bullet',
+                            'kind' => $this->classifySlideBlockKind((string) $bText, $blockIndex),
                             'original_slide_text' => (string) $bText,
                             'is_confused' => $wasConfused,
                             'last_spoken_sec' => null,

@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -53,6 +56,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,6 +77,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -157,7 +162,7 @@ fun SlideVaultAndCaptureScreen(
     feynmanResult: FeynmanEvalResponseDto? = null,
     isEvaluatingFeynman: Boolean = false,
     isReplyingFeynmanOral: Boolean = false,
-    onEvaluateFeynmanVoice: ((audioUri: Uri, vaultSlideId: Long?, slideUri: Uri?) -> Unit)? = null,
+    onEvaluateFeynmanVoice: ((audioUri: Uri, vaultSlideId: Long?, slideUri: Uri?, focusStartPage: Int?, focusEndPage: Int?) -> Unit)? = null,
     onReplyFeynmanOral: ((sessionId: Long, audioUri: Uri) -> Unit)? = null,
     onDismissFeynmanResult: (() -> Unit)? = null,
 ) {
@@ -808,13 +813,102 @@ fun SlideVaultAndCaptureScreen(
                             )
                         }
 
+                        // Tùy chọn phạm vi đối chiếu Feynman (Mặc định: Tự nhận diện phần nói, hỗ trợ nhảy cóc)
+                        var feynmanUsePageRange by remember { mutableStateOf(false) }
+                        var feynmanStartPageText by remember { mutableStateOf("") }
+                        var feynmanEndPageText by remember { mutableStateOf("") }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Surface(
+                                    onClick = { if (!isEvaluatingFeynman) feynmanUsePageRange = false },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (!feynmanUsePageRange) semantics.primarySoft else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (!feynmanUsePageRange) StudyAiPalette.PrimaryCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Tự nhận diện phần nói",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (!feynmanUsePageRange) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (!feynmanUsePageRange) semantics.primaryText else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                    )
+                                }
+                                Surface(
+                                    onClick = { if (!isEvaluatingFeynman) feynmanUsePageRange = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (feynmanUsePageRange) semantics.primarySoft else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (feynmanUsePageRange) StudyAiPalette.PrimaryCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = "Khoanh khoảng trang",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = if (feynmanUsePageRange) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (feynmanUsePageRange) semantics.primaryText else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+
+                            if (!feynmanUsePageRange) {
+                                Text(
+                                    text = "Nói phần nào cũng được (kể cả nhảy cóc) — AI tự lọc đúng trang để chấm, không trừ điểm phần chưa nói.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedTextField(
+                                        value = feynmanStartPageText,
+                                        onValueChange = { feynmanStartPageText = it.filter(Char::isDigit).take(3) },
+                                        label = { Text("Từ trang", fontSize = 11.sp) },
+                                        placeholder = { Text("VD: 1", fontSize = 12.sp) },
+                                        singleLine = true,
+                                        enabled = !isEvaluatingFeynman,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    OutlinedTextField(
+                                        value = feynmanEndPageText,
+                                        onValueChange = { feynmanEndPageText = it.filter(Char::isDigit).take(3) },
+                                        label = { Text("Đến trang", fontSize = 11.sp) },
+                                        placeholder = { Text("VD: 15", fontSize = 12.sp) },
+                                        singleLine = true,
+                                        enabled = !isEvaluatingFeynman,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+
                         Button(
                             onClick = {
                                 feynmanAudioUri?.let { audio ->
+                                    val startP = if (feynmanUsePageRange) feynmanStartPageText.toIntOrNull() else null
+                                    val endP = if (feynmanUsePageRange) feynmanEndPageText.toIntOrNull() else null
                                     onEvaluateFeynmanVoice?.invoke(
                                         audio,
                                         if (feynmanLocalSlideUri == null) activeVaultId else null,
                                         feynmanLocalSlideUri,
+                                        startP,
+                                        endP,
                                     )
                                 }
                             },
@@ -1080,6 +1174,7 @@ private fun QueueProgressCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FeynmanEvaluationCard(
     result: FeynmanEvalResponseDto,
@@ -1197,6 +1292,77 @@ private fun FeynmanEvaluationCard(
 
             if (result.overallFeedback.isNotBlank()) {
                 Text(result.overallFeedback, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+            }
+
+            if (result.coveredSlides.isNotEmpty() && result.totalSlides > 0) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantics.primarySoft.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, StudyAiPalette.PrimaryCobalt.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Đã đối chiếu ${result.coveredSlides.size}/${result.totalSlides} trang (${result.coveragePercent}%)",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = semantics.primaryText,
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                            ) {
+                                Text(
+                                    text = if (result.scopeMode == "range") "Khoanh trang" else "Tự nhận diện",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = semantics.primaryText,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            result.coveredSlides.forEach { pNo ->
+                                Surface(
+                                    shape = RoundedCornerShape(7.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, StudyAiPalette.PrimaryCobalt.copy(alpha = 0.4f)),
+                                ) {
+                                    Text(
+                                        text = "Tr.$pNo",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = semantics.primaryText,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        if (result.uncoveredHint.isNotBlank()) {
+                            Text(
+                                text = result.uncoveredHint,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
 
             if (result.studentTranscript.isNotBlank()) {

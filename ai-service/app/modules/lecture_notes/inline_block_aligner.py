@@ -67,31 +67,109 @@ def _fuzzy_similarity(text1: str, text2: str) -> float:
     return difflib.SequenceMatcher(None, t1, t2).ratio()
 
 
+_URL_ONLY_OR_CONTAINS_RE = re.compile(r"(?:https?://\S+|www\.\S+)", flags=re.IGNORECASE)
+
+_TSQL_CODE_RE = re.compile(
+    r"^(?:ví\s+dụ\s*:\s*)?(?:"
+    r"DECLARE\s+@"
+    r"|SET\s+@\w+"
+    r"|SELECT\s+(?:@|TOP\s+\d+|\*|\w+\s+FROM\b|\w+\s*,)"
+    r"|INSERT\s+INTO\b"
+    r"|UPDATE\s+\w+\s+SET\b"
+    r"|DELETE\s+FROM\b"
+    r"|CREATE\s+(?:TABLE|PROC|PROCEDURE|FUNCTION|VIEW|TRIGGER|INDEX|DATABASE)\b"
+    r"|ALTER\s+TABLE\b"
+    r"|DROP\s+TABLE\b"
+    r"|BEGIN(?:\s+TRAN|\s+TRANSACTION|\s+TRY|\s+CATCH)?\s*;?$"
+    r"|END(?:\s+TRY|\s+CATCH)?\s*;?$"
+    r"|PRINT\s+(?:@|N'|'|\w+\()"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_PROG_CODE_START_RE = re.compile(
+    r"^(?:"
+    r"#include\b"
+    r"|using\s+namespace\b"
+    r"|def\s+\w+\s*\("
+    r"|class\s+\w+\s*[:\{\(]"
+    r"|import\s+[a-zA-Z_][\w\.]*$"
+    r"|from\s+[a-zA-Z_][\w\.]*\s+import\b"
+    r"|(?:if|while|for|switch)\s*\("
+    r"|else\s*(?:\{|if\s*\(|return\b|:)"
+    r"|return\s+[^;]+;"
+    r"|[a-zA-Z_]\w*\s*\([^)]*\)\s*;"
+    r"|\}\s*\w*\s*;?$"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+_CODE_OP_RE = re.compile(r"(?:==|!=|<=|>=|\+=|-=|\+\+|--|->|&&|\|\|)")
+_UNAMBIGUOUS_MATH_SYM_RE = re.compile(r"[∑∫√±≤≥≠≈∞∂∇∈∉⊂⊆×÷]")
+_MATH_FUNC_RE = re.compile(
+    r"\b(?:lim|log|ln|sin|cos|tan|argmax|argmin|max|min|sup|inf)\s*(?:_|\(|\^)"
+    r"|\b[fghpP]\([A-Za-z0-9,\|\s]+\)\s*=",
+)
+_MATH_STRUCT_RE = re.compile(
+    r"(?:[+\-*/^²³Δπλθσαβ]|_[0-9a-zA-Z]|\([xi0-9,\+\-]+\)|\b[a-zA-ZΔ]\s*=)"
+)
+
+
+def is_strict_code_line(clean: str) -> bool:
+    """Nhận diện chặt dòng mã nguồn (T-SQL, C/C++, Python, Java) và loại trừ URL / văn xuôi tiếng Anh."""
+    s = (clean or "").strip()
+    if not s or s.startswith("[Hình minh họa]"):
+        return False
+    if _URL_ONLY_OR_CONTAINS_RE.search(s) and "\n" not in s:
+        return False
+    if _TSQL_CODE_RE.match(s) or _PROG_CODE_START_RE.match(s):
+        return True
+    if s.endswith((";", "{", "}")) and _CODE_OP_RE.search(s) and len(s.split()) < 12:
+        return True
+    return False
+
+
+def is_strict_formula_line(clean: str) -> bool:
+    """Nhận diện chặt công thức toán học thực thụ (tránh nhận nhầm URL, tiêu đề, hoặc chữ lỗi font)."""
+    s = (clean or "").strip()
+    if not s or s.startswith("[Hình minh họa]"):
+        return False
+    if _URL_ONLY_OR_CONTAINS_RE.search(s):
+        return False
+    # Tránh nhầm dòng lỗi font CMap dạng "456/)M<::)/5-)..."
+    weird = sum(1 for c in s if c in "<>;:@^_`~#$*)")
+    if weird >= 4 and len(s.split()) <= 5 and not _UNAMBIGUOUS_MATH_SYM_RE.search(s):
+        return False
+    if _UNAMBIGUOUS_MATH_SYM_RE.search(s):
+        return True
+    if _MATH_FUNC_RE.search(s):
+        return True
+    if "=" in s and len(s.split()) <= 14 and _MATH_STRUCT_RE.search(s):
+        return True
+    return False
+
+
+def classify_slide_line_kind(clean: str, is_first_line: bool = False) -> str:
+    """Phân loại chính xác 1 block slide: 'code' | 'formula' | 'heading' | 'bullet'."""
+    s = (clean or "").strip()
+    if is_strict_code_line(s):
+        return "code"
+    if is_strict_formula_line(s) and not (is_first_line and len(s) < 60 and "=" not in s):
+        return "formula"
+    if is_first_line and len(s) < 95:
+        return "heading"
+    return "bullet"
+
+
 def split_slide_into_blocks(slide_page: int, slide_raw_text: str) -> List[SlideBlock]:
     """Tách nội dung thô của 1 trang slide / phần tài liệu Word thành các khối (heading, bullet, formula, code)."""
     blocks: List[SlideBlock] = []
     lines = [ln.strip() for ln in slide_raw_text.splitlines() if ln.strip()]
-    formula_markers = (
-        "=", "∑", "∫", "√", "Δ", "±", "≤", "≥", "≠", "≈", "∞", "^", "²", "³",
-        "p(x)", "f(x)", "g(x)", "lim", "log", "->", "⇒", "⇔",
-    )
-    code_prefixes = (
-        "declare ", "select ", "insert ", "update ", "delete ", "create ", "set @", "print ",
-        "def ", "class ", "return ", "for ", "while ", "if (", "if(",
-    )
     for idx, line in enumerate(lines, start=1):
         clean = re.sub(r"^[•\-\*\u2022\u25cf\s]+", "", line).strip()
         if not clean:
             continue
-        lower_clean = clean.lower()
-        if idx == 1 and len(clean) < 85 and not any(sym in clean for sym in ("=", "∑", "∫", "√")):
-            kind = "heading"
-        elif any(lower_clean.startswith(cp) for cp in code_prefixes):
-            kind = "code"
-        elif any(sym in clean for sym in formula_markers):
-            kind = "formula"
-        else:
-            kind = "bullet"
+        kind = classify_slide_line_kind(clean, is_first_line=(idx == 1))
         blocks.append(
             SlideBlock(
                 block_id=f"s{slide_page}_b{idx}",

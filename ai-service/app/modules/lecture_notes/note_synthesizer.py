@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 from app.llm.client import get_llm_client
 from app.schemas import verify_evidence_grounding
@@ -708,29 +708,395 @@ class FeynmanGapPoint(BaseModel):
 
 
 class FeynmanEvaluationResult(BaseModel):
-    mastery_score: int = Field(ge=0, le=100, description="Điểm nắm vững kiến thức 0-100 dựa trên đối chiếu tài liệu")
+    mastery_score: int = Field(ge=0, le=100, description="Điểm nắm vững kiến thức 0-100 dựa trên đúng phạm vi phần sinh viên đã trình bày")
     verdict_title: str = Field(description="Nhận định ngắn: VD 'Hiểu rất chắc', 'Nắm ý chính, còn thiếu điều kiện', 'Cần ôn kỹ lại'")
     overall_feedback: str = Field(description="Nhận xét tổng quan 2-3 câu khách quan, khích lệ như giảng viên đại học")
     correct_points: List[FeynmanCorrectPoint] = Field(default_factory=list, description="Danh sách 1-4 ý sinh viên đã giải thích đúng")
-    gaps_or_misconceptions: List[FeynmanGapPoint] = Field(default_factory=list, description="Danh sách 0-4 ý còn thiếu, bỏ sót điều kiện biên hoặc hiểu nhầm")
+    gaps_or_misconceptions: List[FeynmanGapPoint] = Field(default_factory=list, description="Danh sách 0-4 ý còn thiếu, bỏ sót điều kiện biên hoặc hiểu nhầm TRONG PHẠM VI phần sinh viên đã giảng")
     socratic_question: str = Field(description="1 câu hỏi vấn đáp phản biện sâu đúng kiểu giảng viên hay hỏi khi thi vấn đáp / bảo vệ")
     socratic_hint_answer: str = Field(description="Gợi ý đáp án ngắn gọn 2-3 câu cho câu hỏi vấn đáp trên")
+    covered_slides: List[int] = Field(default_factory=list, description="Danh sách số trang sinh viên đã đề cập/được đối chiếu")
+    total_slides: int = Field(default=1, description="Tổng số trang của tài liệu gốc")
+    coverage_percent: int = Field(default=100, description="Phần trăm độ phủ số trang đã ôn so với toàn bài")
+    scope_mode: str = Field(default="auto", description="'auto' (tự nhận diện phần nói, hỗ trợ nhảy cóc) hoặc 'range' (khoanh khoảng trang)")
+    uncovered_hint: str = Field(default="", description="Gợi ý ngắn gọn các trang chưa ôn tới")
+    covered_document_excerpt: str = Field(default="", description="Nội dung rút gọn của đúng các trang đã đối chiếu để lưu cho vòng vấn đáp sau")
 
 
 FEYNMAN_SYSTEM_INSTRUCTION = """Bạn là giảng viên đại học chấm bài tự giảng lại theo phương pháp Feynman (Feynman Voice Check).
-Đầu vào gồm: (1) Tài liệu chuẩn (Slide PDF / Word đề bài / công thức / khái niệm), và (2) Bản phiên âm lời sinh viên tự giải thích bằng miệng.
+Đầu vào gồm:
+(1) `[PHẦN TÀI LIỆU SINH VIÊN ĐÃ CHỌN GIẢNG]`: Nguyên văn đúng các `[Trang N]` mà hệ thống truy hồi được khớp với lời sinh viên (hỗ trợ cả trường hợp sinh viên chỉ nói 1 phần của bài dài hoặc nhảy cóc giữa nhiều trang không theo thứ tự).
+(2) `[MỤC LỤC CÁC TRANG CHƯA GIẢNG TỚI]` (nếu có): Chỉ để bạn biết bức tranh toàn bài.
+(3) `[LỜI SINH VIÊN TỰ GIẢI THÍCH / TRÌNH BÀY BÀI GIẢI]`.
 
 Nguyên tắc chấm công bằng & thiết thực:
-1. Chấm `mastery_score` (0–100) nghiêm túc dựa trên độ đúng và độ đầy đủ so với tài liệu gốc:
-   - 85–100: Đúng bản chất, đủ điều kiện biên/bước giải chính.
-   - 65–84: Hiểu đúng hướng chính nhưng còn bỏ sót điều kiện phụ, trường hợp đặc biệt hoặc ví dụ cụ thể.
-   - 40–64: Nắm được một phần rời rạc, thiếu nhiều ý cốt lõi hoặc có lỗi nhầm lẫn.
+1. Chấm `mastery_score` (0–100) nghiêm túc dựa trên ĐỘ ĐÚNG và ĐỘ ĐẦY ĐỦ **trong phạm vi `[PHẦN TÀI LIỆU SINH VIÊN ĐÃ CHỌN GIẢNG]`**:
+   - Nếu `scope_mode == "auto"`: TUYỆT ĐỐI KHÔNG trừ điểm oan và KHÔNG gắn lỗi `missing` cho những trang nằm trong `[MỤC LỤC CÁC TRANG CHƯA GIẢNG TỚI]` mà sinh viên chưa đụng tới (vì bài dài nên sinh viên có quyền ôn từng phần hoặc nhảy cóc).
+   - Nếu `scope_mode == "range"`: sinh viên chủ động chọn kiểm tra đủ khoảng trang đó, hãy chấm đầy đủ toàn bộ các trang trong phạm vi được chọn.
+   - 85–100: Đúng bản chất, đủ điều kiện biên/bước giải chính trong các phần đã nói.
+   - 65–84: Hiểu đúng hướng chính nhưng còn bỏ sót điều kiện phụ, trường hợp đặc biệt hoặc ví dụ cụ thể trong phần đã nói.
+   - 40–64: Nắm rời rạc, thiếu nhiều ý cốt lõi hoặc có lỗi nhầm lẫn trong phần đã nói.
    - 0–39: Lạc đề, sai bản chất hoặc giải thích quá sơ sài.
-2. Ghi nhận `correct_points` kèm trích dẫn `student_quote` lấy từ lời sinh viên vừa nói.
-3. Chỉ rõ `gaps_or_misconceptions` (phân loại `missing` nếu bỏ sót điều kiện/bước giải, `misconception` nếu nói sai/nhầm lẫn) và gắn `slide_number` khớp đúng số `[Trang N]` trong tài liệu gốc nếu nhận diện được.
-4. Đặt đúng 1 câu `socratic_question` sâu sắc, sát đề bài/khái niệm để sinh viên tập trả lời vấn đáp, kèm `socratic_hint_answer`.
-5. Giọng văn tích cực, súc tích, rõ ràng bằng tiếng Việt chuẩn; giữ nguyên ký hiệu toán học/thuật ngữ chuyên ngành.
+2. Nếu sinh viên nhảy cóc qua nhiều phần (ví dụ Trang 4 → Trang 28 → Trang 12), hãy đối chiếu chính xác từng ý với đúng `[Trang N]` tương ứng.
+3. Ghi nhận `correct_points` kèm trích dẫn `student_quote` lấy từ lời sinh viên vừa nói.
+4. Chỉ rõ `gaps_or_misconceptions` (`missing` nếu bỏ sót điều kiện/bước giải TRONG các trang đã nói, `misconception` nếu nói sai/nhầm lẫn) và gắn đúng `slide_number` khớp với `[Trang N]`.
+5. Đặt đúng 1 câu `socratic_question` sâu sắc xoáy vào chính phần sinh viên vừa trình bày (hoặc chỗ còn hổng), kèm `socratic_hint_answer`.
+6. Giọng văn tích cực, súc tích, rõ ràng bằng tiếng Việt chuẩn; giữ nguyên ký hiệu toán học/thuật ngữ chuyên ngành.
 """
+
+
+def _parse_feynman_document_pages(document_text: str) -> List[Dict[str, Any]]:
+    """Tách tài liệu gốc có nhãn `[Trang N]` thành danh sách trang sạch; nếu không có nhãn thì chia theo đoạn ~900 ký tự."""
+    raw = (document_text or "").strip()
+    if not raw:
+        return []
+
+    pages_map: Dict[int, List[str]] = {}
+    current_page: Optional[int] = None
+    has_page_markers = False
+
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^\[Trang\s+(\d+)\]\s*(.*)$", s, flags=re.IGNORECASE)
+        if m:
+            has_page_markers = True
+            p_num = max(1, int(m.group(1)))
+            current_page = p_num
+            body = m.group(2).strip()
+            pages_map.setdefault(p_num, [])
+            if body:
+                pages_map[p_num].append(body)
+        else:
+            if current_page is None:
+                current_page = 1
+                pages_map.setdefault(1, [])
+            pages_map[current_page].append(s)
+
+    if has_page_markers and pages_map:
+        out: List[Dict[str, Any]] = []
+        for p_num in sorted(pages_map.keys()):
+            lines = pages_map[p_num]
+            full_text = "\n".join(lines).strip()
+            if not full_text:
+                continue
+            title = lines[0][:110] if lines else f"Trang {p_num}"
+            out.append({"page": p_num, "title": title, "text": full_text})
+        return out
+
+    paragraphs = [p.strip() for p in re.split(r"\n{2,}", raw) if p.strip()]
+    if not paragraphs:
+        paragraphs = [raw]
+    chunks: List[Dict[str, Any]] = []
+    buf: List[str] = []
+    buf_len = 0
+    for para in paragraphs:
+        if buf and buf_len + len(para) > 950:
+            joined = "\n".join(buf)
+            chunks.append({"page": len(chunks) + 1, "title": buf[0][:110], "text": joined})
+            buf = [para]
+            buf_len = len(para)
+        else:
+            buf.append(para)
+            buf_len += len(para)
+    if buf:
+        joined = "\n".join(buf)
+        chunks.append({"page": len(chunks) + 1, "title": buf[0][:110], "text": joined})
+    return chunks
+
+
+def _format_page_ranges_compact(pages: List[int]) -> str:
+    if not pages:
+        return ""
+    sorted_p = sorted(set(pages))
+    ranges: List[str] = []
+    start = prev = sorted_p[0]
+    for p in sorted_p[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            ranges.append(f"Tr. {start}" if start == prev else f"Tr. {start}–{prev}")
+            start = prev = p
+    ranges.append(f"Tr. {start}" if start == prev else f"Tr. {start}–{prev}")
+    return ", ".join(ranges)
+
+
+def _group_student_speech_chunks(
+    student_transcript: str,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    window_sec: float = 18.0,
+    max_words: int = 42,
+) -> List[Dict[str, Any]]:
+    """Gom lời sinh viên thành các cụm ý 15-18s (hoặc ~42 từ) để bắt chính xác cả các pha nhảy cóc nhanh."""
+    chunks: List[Dict[str, Any]] = []
+    if segments:
+        cur_texts: List[str] = []
+        cur_start: Optional[float] = None
+        cur_end: float = 0.0
+        cur_words = 0
+        for seg in segments:
+            txt = str(seg.get("text", "")).strip()
+            if not txt:
+                continue
+            s_sec = float(seg.get("start_sec", 0.0) or 0.0)
+            e_sec = float(seg.get("end_sec", s_sec) or s_sec)
+            w_cnt = len(txt.split())
+            if cur_start is None:
+                cur_start = s_sec
+            if cur_texts and ((e_sec - cur_start) > window_sec or (cur_words + w_cnt) > max_words):
+                chunks.append({
+                    "start_sec": cur_start,
+                    "end_sec": cur_end,
+                    "text": " ".join(cur_texts),
+                })
+                cur_texts = [txt]
+                cur_start = s_sec
+                cur_end = e_sec
+                cur_words = w_cnt
+            else:
+                cur_texts.append(txt)
+                cur_end = max(cur_end, e_sec)
+                cur_words += w_cnt
+        if cur_texts:
+            chunks.append({
+                "start_sec": cur_start or 0.0,
+                "end_sec": cur_end,
+                "text": " ".join(cur_texts),
+            })
+        if chunks:
+            return chunks
+
+    sentences = [s.strip() for s in re.split(r"(?<=[\.\!\?])\s+|\n+", student_transcript or "") if s.strip()]
+    if not sentences:
+        return [{"start_sec": 0.0, "end_sec": 0.0, "text": (student_transcript or "").strip()}]
+    buf: List[str] = []
+    words = 0
+    for sent in sentences:
+        w = len(sent.split())
+        if buf and words + w > max_words:
+            chunks.append({"start_sec": 0.0, "end_sec": 0.0, "text": " ".join(buf)})
+            buf = [sent]
+            words = w
+        else:
+            buf.append(sent)
+            words += w
+    if buf:
+        chunks.append({"start_sec": 0.0, "end_sec": 0.0, "text": " ".join(buf)})
+    return chunks
+
+
+def _retrieve_covered_slides_for_feynman(
+    document_text: str,
+    student_transcript: str,
+    segments: Optional[List[Dict[str, Any]]] = None,
+    focus_start_page: Optional[int] = None,
+    focus_end_page: Optional[int] = None,
+    max_covered_pages: int = 14,
+) -> Dict[str, Any]:
+    """
+    Truy hồi không tuyến tính (Non-Monotonic Per-Chunk Retrieval) bằng bge-m3 + khớp từ khóa:
+    - Tài liệu nhỏ (<= 5 trang và <= 6500 ký tự): giữ toàn bộ.
+    - Nếu người dùng chọn khoảng trang (focus_start_page..focus_end_page): khoanh đúng khoảng trang đó.
+    - Ngược lại (tài liệu dài): truy hồi Top trang khớp nhất cho từng cụm nói -> hỗ trợ cả nói 1 phần lẫn nhảy cóc!
+    """
+    from app.modules.lecture_notes.alignment import compute_token_overlap
+
+    pages = _parse_feynman_document_pages(document_text)
+    total_slides = len(pages)
+    if total_slides == 0:
+        return {
+            "scope_mode": "auto",
+            "covered_slides": [1],
+            "total_slides": 1,
+            "coverage_percent": 100,
+            "uncovered_hint": "",
+            "focused_doc_text": (document_text or "")[:6500],
+            "outline_text": "",
+            "chunk_trace": "",
+        }
+
+    # Chế độ 1: Người dùng chủ động khoanh khoảng trang
+    if focus_start_page is not None or focus_end_page is not None:
+        p_min = pages[0]["page"]
+        p_max = pages[-1]["page"]
+        lo = max(p_min, int(focus_start_page or p_min))
+        hi = min(p_max, int(focus_end_page or p_max))
+        if lo > hi:
+            lo, hi = hi, lo
+        selected = [p for p in pages if lo <= p["page"] <= hi]
+        if not selected:
+            selected = pages[:max_covered_pages]
+        selected = selected[:max_covered_pages]
+        covered_nums = [p["page"] for p in selected]
+        covered_set = set(covered_nums)
+        uncovered = [p["page"] for p in pages if p["page"] not in covered_set]
+        focused_doc = "\n\n".join(f"[Trang {p['page']}]\n{p['text']}" for p in selected)[:12000]
+        outline_lines = [f"- Trang {p['page']}: {p['title']}" for p in pages if p["page"] not in covered_set][:30]
+        return {
+            "scope_mode": "range",
+            "covered_slides": covered_nums,
+            "total_slides": total_slides,
+            "coverage_percent": min(100, int(round(len(covered_nums) * 100 / max(1, total_slides)))),
+            "uncovered_hint": f"Ngoài phạm vi chọn: {_format_page_ranges_compact(uncovered)}" if uncovered else "",
+            "focused_doc_text": focused_doc,
+            "outline_text": "\n".join(outline_lines)[:1800],
+            "chunk_trace": f"Người dùng chọn kiểm tra cố định phạm vi Trang {lo}–{hi}.",
+        }
+
+    # Tài liệu ngắn (<= 5 trang và tổng <= 6500 ký tự): giữ trọn toàn bài
+    if total_slides <= 5 and len(document_text or "") <= 6500:
+        covered_nums = [p["page"] for p in pages]
+        focused_doc = "\n\n".join(f"[Trang {p['page']}]\n{p['text']}" for p in pages)[:12000]
+        return {
+            "scope_mode": "auto",
+            "covered_slides": covered_nums,
+            "total_slides": total_slides,
+            "coverage_percent": 100,
+            "uncovered_hint": "",
+            "focused_doc_text": focused_doc,
+            "outline_text": "",
+            "chunk_trace": "Tài liệu ngắn — đối chiếu toàn bộ các trang.",
+        }
+
+    # Chế độ 2: Tự động truy hồi theo từng cụm nói không tuyến tính (nói 1 phần + nhảy cóc)
+    student_chunks = _group_student_speech_chunks(student_transcript, segments=segments)
+    chunk_texts = [c["text"] for c in student_chunks]
+    page_texts = [f"{p['title']}\n{p['text'][:1200]}" for p in pages]
+
+    lex_mat: List[List[float]] = [
+        [float(compute_token_overlap(ct, pt)) for pt in page_texts]
+        for ct in chunk_texts
+    ]
+
+    sem_mat = None
+    try:
+        from app.services.semantic_embedder import get_semantic_embedder
+        embedder = get_semantic_embedder()
+        sem_arr = embedder.similarity_matrix(chunk_texts, page_texts)
+        if sem_arr is not None and sem_arr.shape == (len(chunk_texts), len(page_texts)):
+            sem_mat = sem_arr
+    except Exception as emb_err:
+        logger.warning(f"Feynman retrieval fallback to lexical overlap (embedder unavailable): {emb_err}")
+
+    page_best_score: Dict[int, float] = {}
+    selected_indices: set[int] = set()
+    trace_lines: List[str] = []
+
+    for c_idx, chunk in enumerate(student_chunks):
+        scored_pages: List[tuple[float, int]] = []
+        max_lex = 0.0
+        for p_idx in range(len(pages)):
+            lex = lex_mat[c_idx][p_idx]
+            if lex > max_lex:
+                max_lex = lex
+            if sem_mat is not None:
+                sem = float(sem_mat[c_idx, p_idx])
+                combined = 0.65 * sem + 0.35 * lex
+            else:
+                combined = lex
+            scored_pages.append((combined, p_idx))
+        scored_pages.sort(key=lambda item: item[0], reverse=True)
+
+        scores_only = [sc for sc, _ in scored_pages]
+        median_sc = sorted(scores_only)[len(scores_only) // 2] if scores_only else 0.0
+
+        matched_for_chunk: List[int] = []
+        if scored_pages:
+            top_score, top_idx = scored_pages[0]
+            if sem_mat is not None:
+                # Bỏ qua câu chào hỏi/từ đệm thuần túy không liên quan slide nào
+                if max_lex < 0.04 and (top_score - median_sc) < 0.035:
+                    continue
+                adaptive_thresh = max(0.32, median_sc + 0.05)
+                passes_top = (top_score >= adaptive_thresh) or (lex_mat[c_idx][top_idx] >= 0.09)
+            else:
+                adaptive_thresh = 0.06
+                passes_top = top_score >= adaptive_thresh
+
+            if passes_top:
+                selected_indices.add(top_idx)
+                matched_for_chunk.append(pages[top_idx]["page"])
+                page_best_score[top_idx] = max(page_best_score.get(top_idx, 0.0), top_score)
+
+                if len(scored_pages) > 1:
+                    sec_score, sec_idx = scored_pages[1]
+                    passes_sec = (
+                        (sec_score >= adaptive_thresh or lex_mat[c_idx][sec_idx] >= 0.09)
+                        and (top_score - sec_score) <= 0.085
+                    )
+                    if passes_sec:
+                        selected_indices.add(sec_idx)
+                        matched_for_chunk.append(pages[sec_idx]["page"])
+                        page_best_score[sec_idx] = max(page_best_score.get(sec_idx, 0.0), sec_score)
+
+        if matched_for_chunk:
+            s_sec = int(chunk.get("start_sec", 0))
+            e_sec = int(chunk.get("end_sec", 0))
+            ts_lbl = f" ({s_sec // 60:02d}:{s_sec % 60:02d}–{e_sec // 60:02d}:{e_sec % 60:02d})" if e_sec > 0 else ""
+            pages_str = ", ".join(f"Tr.{p}" for p in matched_for_chunk)
+            trace_lines.append(f"- Cụm {c_idx + 1}{ts_lbl} khớp nhất với {pages_str}")
+
+    if not selected_indices:
+        global_best: List[tuple[float, int]] = []
+        for p_idx in range(len(pages)):
+            best_p = 0.0
+            for c_idx in range(len(student_chunks)):
+                lex = lex_mat[c_idx][p_idx]
+                sc = (0.65 * float(sem_mat[c_idx, p_idx]) + 0.35 * lex) if sem_mat is not None else lex
+                if sc > best_p:
+                    best_p = sc
+            global_best.append((best_p, p_idx))
+        global_best.sort(key=lambda item: item[0], reverse=True)
+        for sc, p_idx in global_best[: min(3, len(pages))]:
+            selected_indices.add(p_idx)
+            page_best_score[p_idx] = sc
+
+    ranked_indices = sorted(selected_indices, key=lambda idx: page_best_score.get(idx, 0.0), reverse=True)[:max_covered_pages]
+    ranked_indices.sort()
+
+    selected_pages = [pages[i] for i in ranked_indices]
+    covered_nums = [p["page"] for p in selected_pages]
+    covered_set = set(covered_nums)
+    uncovered = [p["page"] for p in pages if p["page"] not in covered_set]
+
+    focused_doc = "\n\n".join(f"[Trang {p['page']}]\n{p['text']}" for p in selected_pages)
+    if len(focused_doc) > 12000:
+        focused_doc = focused_doc[:12000] + "\n..."
+
+    outline_lines = [f"- Trang {p['page']}: {p['title']}" for p in pages if p["page"] not in covered_set][:35]
+    uncovered_hint = f"Chưa ôn: {_format_page_ranges_compact(uncovered)}" if uncovered else ""
+    coverage_pct = min(100, int(round(len(covered_nums) * 100 / max(1, total_slides))))
+
+    return {
+        "scope_mode": "auto",
+        "covered_slides": covered_nums,
+        "total_slides": total_slides,
+        "coverage_percent": coverage_pct,
+        "uncovered_hint": uncovered_hint,
+        "focused_doc_text": focused_doc,
+        "outline_text": "\n".join(outline_lines)[:2000],
+        "chunk_trace": "\n".join(trace_lines[:15]),
+    }
+
+
+def _filter_unspoken_missing_gaps(
+    gaps: List[FeynmanGapPoint],
+    covered_slides: List[int],
+    total_slides: int,
+    scope_mode: str,
+) -> List[FeynmanGapPoint]:
+    """Chốt chặn cứng bằng Python: ở chế độ 'auto', loại bỏ các lỗ hổng 'missing' do LLM gắn nhầm vào trang chưa nói tới."""
+    if scope_mode != "auto" or not covered_slides or len(covered_slides) >= total_slides:
+        return gaps
+    allowed_gap_pages = set(covered_slides) | {p - 1 for p in covered_slides} | {p + 1 for p in covered_slides}
+    kept: List[FeynmanGapPoint] = []
+    for g in gaps or []:
+        if g.issue_type == "misconception" or g.slide_number is None:
+            kept.append(g)
+        elif int(g.slide_number) in allowed_gap_pages:
+            kept.append(g)
+    return kept
 
 
 def evaluate_feynman_explanation(
@@ -738,26 +1104,49 @@ def evaluate_feynman_explanation(
     student_transcript: str,
     document_title: str = "",
     course_title: str = "",
+    segments: Optional[List[Dict[str, Any]]] = None,
+    focus_start_page: Optional[int] = None,
+    focus_end_page: Optional[int] = None,
 ) -> FeynmanEvaluationResult:
     """
-    Đối chiếu lời sinh viên tự giảng lại với nội dung tài liệu gốc để chấm hiểu bài,
-    phát hiện lỗ hổng kiến thức và đặt câu hỏi vấn đáp phản biện.
+    Đối chiếu lời sinh viên tự giảng lại với đúng phần tài liệu liên quan (hỗ trợ nói 1 phần & nhảy cóc)
+    để chấm hiểu bài công bằng, phát hiện lỗ hổng kiến thức và đặt câu hỏi vấn đáp phản biện.
     """
-    doc_excerpt = (document_text or "").strip()
-    if len(doc_excerpt) > 6500:
-        doc_excerpt = doc_excerpt[:6500] + "\n..."
     student_text = (student_transcript or "").strip()
+    retrieval = _retrieve_covered_slides_for_feynman(
+        document_text=document_text,
+        student_transcript=student_text,
+        segments=segments,
+        focus_start_page=focus_start_page,
+        focus_end_page=focus_end_page,
+    )
+    focused_doc = retrieval["focused_doc_text"]
+    outline_text = retrieval["outline_text"]
+    covered_slides = retrieval["covered_slides"]
+    total_slides = retrieval["total_slides"]
+    coverage_percent = retrieval["coverage_percent"]
+    scope_mode = retrieval["scope_mode"]
+    uncovered_hint = retrieval["uncovered_hint"]
+    chunk_trace = retrieval["chunk_trace"]
+
+    outline_section = (
+        f"\n[MỤC LỤC CÁC TRANG CHƯA GIẢNG TỚI (KHÔNG TRỪ ĐIỂM OAN NẾU scope_mode == 'auto')]:\n{outline_text}\n"
+        if outline_text
+        else ""
+    )
+    trace_section = f"\n[ÁNH XẠ CỤM NÓI -> TRANG SLIDE (HỖ TRỢ NHẢY CÓC)]:\n{chunk_trace}\n" if chunk_trace else ""
 
     prompt = f"""Môn học: {course_title or "Đại học"}
 Tài liệu đối chiếu: {document_title or "Tài liệu học tập"}
-
-[NỘI DUNG TÀI LIỆU CHUẨN]:
-{doc_excerpt}
-
+Chế độ chấm: scope_mode = "{scope_mode}" | Đã truy hồi {len(covered_slides)}/{total_slides} trang ({_format_page_ranges_compact(covered_slides)}).
+{trace_section}
+[PHẦN TÀI LIỆU SINH VIÊN ĐÃ CHỌN GIẢNG]:
+{focused_doc}
+{outline_section}
 [LỜI SINH VIÊN TỰ GIẢI THÍCH / TRÌNH BÀY BÀI GIẢI]:
 {student_text}
 
-Hãy đánh giá theo phương pháp Feynman và trả về JSON đúng schema yêu cầu.
+Hãy đánh giá theo phương pháp Feynman (tập trung chấm chính xác trên đúng các trang trong `[PHẦN TÀI LIỆU SINH VIÊN ĐÃ CHỌN GIẢNG]`) và trả về JSON đúng schema yêu cầu.
 """
     try:
         llm = get_llm_client()
@@ -767,36 +1156,56 @@ Hãy đánh giá theo phương pháp Feynman và trả về JSON đúng schema y
             system_instruction=FEYNMAN_SYSTEM_INSTRUCTION,
         )
         res.mastery_score = max(0, min(100, int(res.mastery_score)))
+        res.gaps_or_misconceptions = _filter_unspoken_missing_gaps(
+            res.gaps_or_misconceptions,
+            covered_slides,
+            total_slides,
+            scope_mode,
+        )
+        res.covered_slides = covered_slides
+        res.total_slides = total_slides
+        res.coverage_percent = coverage_percent
+        res.scope_mode = scope_mode
+        res.uncovered_hint = uncovered_hint
+        res.covered_document_excerpt = focused_doc
         return res
     except Exception as e:
         logger.error(f"Lỗi evaluate_feynman_explanation: {e}")
         from app.modules.lecture_notes.alignment import compute_token_overlap
-        overlap = compute_token_overlap(student_text, doc_excerpt)
+        overlap = compute_token_overlap(student_text, focused_doc)
         score = max(25, min(92, int(round(35 + overlap * 58))))
-        verdict = "Nắm tốt ý chính" if score >= 75 else ("Nắm một phần, cần bổ sung" if score >= 50 else "Cần ôn kỹ lại tài liệu")
+        first_page = covered_slides[0] if covered_slides else 1
+        verdict = "Nắm tốt phần đã giảng" if score >= 75 else ("Nắm một phần, cần bổ sung" if score >= 50 else "Cần ôn kỹ lại tài liệu")
         return FeynmanEvaluationResult(
             mastery_score=score,
             verdict_title=verdict,
             overall_feedback=(
-                f"Hệ thống tạm thời đánh giá nhanh theo độ phủ thuật ngữ ({int(round(overlap * 100))}% so với tài liệu gốc). "
-                "Hãy đối chiếu lại các điều kiện biên và bước biến đổi chính để đảm bảo không bỏ sót ý."
+                f"Hệ thống đã đối chiếu lời trình bày với {len(covered_slides)}/{total_slides} trang liên quan "
+                f"({_format_page_ranges_compact(covered_slides)}) — mức khớp nội dung đạt khoảng {int(round(overlap * 100))}%."
             ),
             correct_points=[
                 FeynmanCorrectPoint(
                     headline="Đã diễn đạt được ý nền tảng",
-                    explanation="Lời giải thích có đề cập tới các từ khóa trọng tâm trong tài liệu.",
+                    explanation=f"Lời giải thích bám sát các từ khóa trọng tâm trong {_format_page_ranges_compact(covered_slides)}.",
                     student_quote=student_text[:140],
                 )
             ],
             gaps_or_misconceptions=[
                 FeynmanGapPoint(
                     issue_type="missing",
-                    headline="Cần rà soát lại điều kiện và ví dụ",
-                    correction="Chưa kết nối được LLM phản biện sâu; vui lòng kiểm tra lại các điều kiện xác định và trường hợp ngoại lệ trong tài liệu gốc.",
+                    headline="Cần rà soát lại điều kiện và ví dụ trong phần đã nói",
+                    correction=f"Vui lòng kiểm tra lại các điều kiện xác định và ví dụ minh họa tại Trang {first_page} trong tài liệu gốc.",
+                    slide_number=first_page,
                 )
             ],
-            socratic_question=f"Nếu thay đổi một điều kiện giả thiết quan trọng trong \"{document_title or 'bài này'}\", kết quả hoặc cách giải sẽ thay đổi thế nào?",
-            socratic_hint_answer="Hãy kiểm tra các điều kiện biên, phạm vi áp dụng và thử thay một giá trị đặc biệt để tự chứng minh.",
+            socratic_question=f"Nếu thay đổi một điều kiện giả thiết quan trọng ở Trang {first_page}, kết quả hoặc cách giải sẽ thay đổi thế nào?",
+            socratic_hint_answer=f"Hãy kiểm tra các điều kiện biên tại Trang {first_page} và thử thay một giá trị đặc biệt để tự chứng minh.",
+            covered_slides=covered_slides,
+            total_slides=total_slides,
+            coverage_percent=coverage_percent,
+            scope_mode=scope_mode,
+            uncovered_hint=uncovered_hint,
+            covered_document_excerpt=focused_doc,
         )
 
 

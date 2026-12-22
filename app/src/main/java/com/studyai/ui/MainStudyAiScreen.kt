@@ -168,7 +168,7 @@ fun MainStudyAiScreen(
     feynmanResult: FeynmanEvalResponseDto? = null,
     isEvaluatingFeynman: Boolean = false,
     isReplyingFeynmanOral: Boolean = false,
-    onEvaluateFeynmanVoice: ((android.net.Uri, Long?, android.net.Uri?) -> Unit)? = null,
+    onEvaluateFeynmanVoice: ((android.net.Uri, Long?, android.net.Uri?, Int?, Int?) -> Unit)? = null,
     onReplyFeynmanOral: ((Long, android.net.Uri) -> Unit)? = null,
     onDismissFeynmanResult: (() -> Unit)? = null,
     examReadiness: com.studyai.data.model.CourseExamReadinessResponseDto? = null,

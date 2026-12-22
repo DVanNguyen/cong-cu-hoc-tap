@@ -149,7 +149,7 @@ class MainActivity : ComponentActivity() {
                             feynmanResult = feynmanResult,
                             isEvaluatingFeynman = isEvaluatingFeynman,
                             isReplyingFeynmanOral = isReplyingFeynmanOral,
-                            onEvaluateFeynmanVoice = { audioUri, vaultId, slideUri ->
+                            onEvaluateFeynmanVoice = { audioUri, vaultId, slideUri, focusStart, focusEnd ->
                                 viewModel.evaluateFeynmanVoice(
                                     context = this@MainActivity,
                                     audioUri = audioUri,
@@ -157,6 +157,8 @@ class MainActivity : ComponentActivity() {
                                     slideUri = slideUri,
                                     lectureId = if (vaultId == null && slideUri == null && currentLectureId > 0L) currentLectureId else null,
                                     languageMode = selectedLanguageMode,
+                                    focusStartPage = focusStart,
+                                    focusEndPage = focusEnd,
                                 )
                             },
                             onReplyFeynmanOral = { sessionId, audioUri ->

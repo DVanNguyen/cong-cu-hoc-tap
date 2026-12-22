@@ -140,16 +140,130 @@ data class AnnotatedSlidePageUi(
     val blocks: List<SlideDocumentBlockUi>,
 )
 
-private fun isCodeLikeBlock(kind: String, text: String): Boolean {
-    if (kind.equals("code", ignoreCase = true) || kind.equals("formula", ignoreCase = true)) return true
-    val upper = text.uppercase().trimStart()
-    val prefixes = listOf(
-        "DECLARE ", "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ",
-        "SET @", "PRINT ", "BEGIN", "END;", "IF (", "IF(", "WHILE ", "ELSE",
-        "DEF ", "CLASS ", "IMPORT ", "RETURN ", "FOR ", "FROM ", "WHERE ",
-    )
-    if (prefixes.any { upper.startsWith(it) || upper.contains("\n$it") }) return true
-    return listOf(";", "{", "}", "()", "->", "@").count { text.contains(it) } >= 2
+private val PUA_SYMBOL_REPLACEMENTS = mapOf(
+    '\uf0a5' to "∞",
+    '\uf0a3' to "≤",
+    '\uf0b3' to "≥",
+    '\uf0b9' to "≠",
+    '\uf0b1' to "±",
+    '\uf0ae' to "→",
+    '\uf0ac' to "←",
+    '\uf0de' to "⇒",
+    '\uf0db' to "⇔",
+    '\uf0b4' to "×",
+    '\uf0b8' to "÷",
+    '\uf0d7' to "·",
+    '\uf0ce' to "∈",
+    '\uf0cf' to "∉",
+)
+
+private val URL_REGEX = Regex("""(?:https?://\S+|www\.\S+)""", RegexOption.IGNORE_CASE)
+private val TSQL_CODE_REGEX = Regex(
+    """^(?:ví\s+dụ\s*:\s*)?(?:DECLARE\s+@|SET\s+@\w+|SELECT\s+(?:@|TOP\s+\d+|\*|\w+\s+FROM\b|\w+\s*,)|INSERT\s+INTO\b|UPDATE\s+\w+\s+SET\b|DELETE\s+FROM\b|CREATE\s+(?:TABLE|PROC|PROCEDURE|FUNCTION|VIEW|TRIGGER|INDEX|DATABASE)\b|ALTER\s+TABLE\b|DROP\s+TABLE\b|BEGIN(?:\s+TRAN|\s+TRANSACTION|\s+TRY|\s+CATCH)?\s*;?$|END(?:\s+TRY|\s+CATCH)?\s*;?$|PRINT\s+(?:@|N'|'|\w+\())""",
+    RegexOption.IGNORE_CASE,
+)
+private val PROG_CODE_REGEX = Regex(
+    """^(?:#include\b|using\s+namespace\b|def\s+\w+\s*\(|class\s+\w+\s*[:\{\(]|import\s+[a-zA-Z_][\w.]*$|from\s+[a-zA-Z_][\w.]*\s+import\b|(?:if|while|for|switch)\s*\(|else\s*(?:\{|if\s*\(|return\b|:)|return\s+[^;]+;|[a-zA-Z_]\w*\s*\([^)]*\)\s*;|\}\s*\w*\s*;?$)""",
+    RegexOption.IGNORE_CASE,
+)
+private val CODE_OP_REGEX = Regex("""(?:==|!=|<=|>=|\+=|-=|\+\+|--|->|&&|\|\|)""")
+private val MATH_SYM_REGEX = Regex("""[∑∫√±≤≥≠≈∞∂∇∈∉⊂⊆×÷]""")
+private val MATH_FUNC_REGEX = Regex("""\b(?:lim|log|ln|sin|cos|tan|argmax|argmin|max|min|sup|inf)\s*(?:_|\(|\^)|\b[fghpP]\([A-Za-z0-9,|\s]+\)\s*=""")
+private val MATH_STRUCT_REGEX = Regex("""(?:[+\-*/^²³Δπλθσαβ]|_[0-9a-zA-Z]|\([xi0-9,+\-]+\)|\b[a-zA-ZΔ]\s*=)""")
+private val NUMBERED_PREFIX_REGEX = Regex("""^(?:\d{1,2}[.)]|[a-zA-Z][.)]|[IVX]{1,4}\.)\s+""")
+
+private fun sanitizeSlideDisplayText(raw: String): String {
+    if (raw.isEmpty()) return raw
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        val mapped = PUA_SYMBOL_REPLACEMENTS[ch]
+        if (mapped != null) {
+            sb.append(mapped)
+        } else if (ch in '\uE000'..'\uF8FF') {
+            continue
+        } else {
+            sb.append(ch)
+        }
+    }
+    return sb.toString().replace(Regex("[ \\t]+"), " ").trim()
+}
+
+private fun detectSpecialBlockKind(text: String): String? {
+    val s = text.trim()
+    if (s.isEmpty() || s.startsWith("[Hình minh họa]")) return null
+    val hasUrl = URL_REGEX.containsMatchIn(s)
+    if (!hasUrl || s.contains('\n')) {
+        val words = s.split(Regex("\\s+")).count { it.isNotEmpty() }
+        val isCode = TSQL_CODE_REGEX.containsMatchIn(s) ||
+            PROG_CODE_REGEX.containsMatchIn(s) ||
+            ((s.endsWith(";") || s.endsWith("{") || s.endsWith("}")) && CODE_OP_REGEX.containsMatchIn(s) && words < 12)
+        if (isCode) return "code"
+    }
+    if (!hasUrl) {
+        val hasMathSym = MATH_SYM_REGEX.containsMatchIn(s)
+        val weirdCount = s.count { it in "<>;:@^_`~#$*)" }
+        val words = s.split(Regex("\\s+")).count { it.isNotEmpty() }
+        val looksGarbled = weirdCount >= 4 && words <= 5 && !hasMathSym
+        if (!looksGarbled) {
+            val isFormula = hasMathSym ||
+                MATH_FUNC_REGEX.containsMatchIn(s) ||
+                (s.contains('=') && words <= 14 && MATH_STRUCT_REGEX.containsMatchIn(s))
+            if (isFormula) return "formula"
+        }
+    }
+    return null
+}
+
+private fun coalesceWrappedBlocksForDisplay(blocks: List<SlideDocumentBlockUi>): List<SlideDocumentBlockUi> {
+    if (blocks.isEmpty()) return emptyList()
+    val sanitized = blocks.map { it.copy(originalSlideText = sanitizeSlideDisplayText(it.originalSlideText)) }
+        .filter { it.originalSlideText.isNotEmpty() }
+    if (sanitized.size <= 1) return sanitized
+
+    val merged = mutableListOf<SlideDocumentBlockUi>()
+    for (curr in sanitized) {
+        if (merged.isEmpty()) {
+            merged.add(curr)
+            continue
+        }
+        val prev = merged.last()
+        val prevText = prev.originalSlideText.trimEnd()
+        val currText = curr.originalSlideText.trimStart()
+
+        val canMerge = prev.kind == "bullet" &&
+            curr.kind == "bullet" &&
+            prev.isMarkedConfused == curr.isMarkedConfused &&
+            prevText.length > 1 &&
+            currText.length > 1 &&
+            !prevText.startsWith("[Hình minh họa]") &&
+            !currText.startsWith("[Hình minh họa]") &&
+            !NUMBERED_PREFIX_REGEX.containsMatchIn(currText) &&
+            detectSpecialBlockKind(prevText) == null &&
+            detectSpecialBlockKind(currText) == null &&
+            (
+                prevText.endsWith(",") ||
+                    (
+                        !prevText.endsWith(".") &&
+                            !prevText.endsWith("?") &&
+                            !prevText.endsWith("!") &&
+                            !prevText.endsWith(";") &&
+                            !prevText.endsWith(":") &&
+                            currText.firstOrNull()?.isLowerCase() == true
+                        )
+                )
+
+        if (canMerge) {
+            merged[merged.lastIndex] = prev.copy(
+                originalSlideText = "$prevText $currText",
+                isCurrentlySpoken = prev.isCurrentlySpoken || curr.isCurrentlySpoken,
+                inlineNotes = prev.inlineNotes + curr.inlineNotes,
+                highlights = (prev.highlights + curr.highlights).distinctBy { it.term.lowercase() },
+            )
+        } else {
+            merged.add(curr)
+        }
+    }
+    return merged
 }
 
 private fun cleanSlideTitle(slideTitle: String, pageNumber: Int): String {
@@ -741,15 +855,16 @@ private fun AnnotatedSlidePageCard(
     }
 
     val visibleBlocks = remember(page.blocks, displayTitle, page.pageNumber) {
-        page.blocks.filterIndexed { idx, block ->
+        val filtered = page.blocks.filterIndexed { idx, block ->
             !(idx == 0 &&
                 page.blocks.size > 1 &&
                 block.kind.equals("heading", ignoreCase = true) &&
-                cleanSlideTitle(block.originalSlideText, page.pageNumber).equals(displayTitle, ignoreCase = true) &&
+                cleanSlideTitle(sanitizeSlideDisplayText(block.originalSlideText), page.pageNumber).equals(displayTitle, ignoreCase = true) &&
                 block.inlineNotes.isEmpty() &&
                 block.highlights.isEmpty() &&
                 !block.isMarkedConfused)
         }
+        coalesceWrappedBlocksForDisplay(filtered)
     }
 
     Surface(
@@ -835,9 +950,11 @@ private fun SlideBlockRow(
     onDeleteNote: (String) -> Unit,
 ) {
     val semantics = StudyAiExtras.colors
-    val isCode = remember(block.kind, block.originalSlideText) {
-        isCodeLikeBlock(block.kind, block.originalSlideText)
+    val specialKind = remember(block.originalSlideText) {
+        detectSpecialBlockKind(block.originalSlideText)
     }
+    val isSpecialBox = specialKind != null
+    val isCaptionLine = block.originalSlideText.startsWith("[Hình minh họa]")
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Surface(
@@ -872,11 +989,15 @@ private fun SlideBlockRow(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    if (isCode) {
+                    if (isSpecialBox) {
+                        val isFormulaBox = specialKind == "formula"
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = StudyAiPalette.CodeBg,
-                            border = BorderStroke(1.dp, StudyAiPalette.CodeBorder),
+                            color = if (isFormulaBox) semantics.primarySoft.copy(alpha = 0.45f) else StudyAiPalette.CodeBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isFormulaBox) StudyAiPalette.PrimaryCobalt.copy(alpha = 0.4f) else StudyAiPalette.CodeBorder,
+                            ),
                             modifier = Modifier.weight(1f),
                         ) {
                             Column {
@@ -885,11 +1006,16 @@ private fun SlideBlockRow(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    Icon(Icons.Default.Code, null, tint = StudyAiPalette.InkMutedDark, modifier = Modifier.size(13.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Code,
+                                        contentDescription = null,
+                                        tint = if (isFormulaBox) semantics.primaryText else StudyAiPalette.InkMutedDark,
+                                        modifier = Modifier.size(13.dp),
+                                    )
                                     Text(
-                                        text = "CÚ PHÁP / CÔNG THỨC",
+                                        text = if (isFormulaBox) "CÔNG THỨC" else "ĐOẠN MÃ / CÚ PHÁP",
                                         style = StudyAiTimestampTextStyle,
-                                        color = StudyAiPalette.InkMutedDark,
+                                        color = if (isFormulaBox) semantics.primaryText else StudyAiPalette.InkMutedDark,
                                     )
                                 }
                                 Box(
@@ -901,10 +1027,26 @@ private fun SlideBlockRow(
                                     Text(
                                         text = block.originalSlideText,
                                         style = StudyAiCodeTextStyle,
-                                        color = StudyAiPalette.CodeInk,
+                                        color = if (isFormulaBox) MaterialTheme.colorScheme.onSurface else StudyAiPalette.CodeInk,
                                     )
                                 }
                             }
+                        }
+                    } else if (isCaptionLine) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = semantics.tealSoft.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, StudyAiPalette.Teal.copy(alpha = 0.35f)),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = block.originalSlideText,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = semantics.tealText,
+                                    fontStyle = FontStyle.Italic,
+                                ),
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                            )
                         }
                     } else {
                         val annotatedText = remember(block.originalSlideText, block.kind, block.highlights, semantics) {

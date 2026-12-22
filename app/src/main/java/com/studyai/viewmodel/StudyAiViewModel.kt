@@ -1293,6 +1293,8 @@ class StudyAiViewModel(
         slideUri: Uri? = null,
         lectureId: Long? = null,
         languageMode: LectureLanguageMode = _languageMode.value,
+        focusStartPage: Int? = null,
+        focusEndPage: Int? = null,
     ) {
         viewModelScope.launch {
             _isEvaluatingFeynman.value = true
@@ -1315,6 +1317,8 @@ class StudyAiViewModel(
                     lectureId = resolvedLectureId?.takeIf { it > 0L }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
                     slideFile = slidePair?.first,
                     language = languageMode.apiCode.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    focusStartPage = focusStartPage?.takeIf { it > 0 }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
+                    focusEndPage = focusEndPage?.takeIf { it > 0 }?.toString()?.toRequestBody("text/plain".toMediaTypeOrNull()),
                 )
                 if (res.isSuccessful && res.body() != null) {
                     _feynmanResult.value = res.body()

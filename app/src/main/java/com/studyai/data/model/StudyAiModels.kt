@@ -305,6 +305,11 @@ data class FeynmanEvalResponseDto(
     @SerializedName("socratic_question") val socraticQuestion: String = "",
     @SerializedName("socratic_hint_answer") val socraticHintAnswer: String = "",
     @SerializedName("oral_turns") val oralTurns: List<FeynmanOralTurnDto> = emptyList(),
+    @SerializedName("covered_slides") val coveredSlides: List<Int> = emptyList(),
+    @SerializedName("total_slides") val totalSlides: Int = 0,
+    @SerializedName("coverage_percent") val coveragePercent: Int = 100,
+    @SerializedName("scope_mode") val scopeMode: String = "auto",
+    @SerializedName("uncovered_hint") val uncoveredHint: String = "",
 )
 
 // ============================================================================

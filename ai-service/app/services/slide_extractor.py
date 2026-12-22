@@ -13,12 +13,42 @@ from pptx import Presentation
 logger = logging.getLogger("slide_extractor")
 
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\xad\ufffd]")
+_PUA_SYMBOL_MAP = {
+    "\uf0a5": "∞",
+    "\uf0a3": "≤",
+    "\uf0b3": "≥",
+    "\uf0b9": "≠",
+    "\uf0b1": "±",
+    "\uf0ae": "→",
+    "\uf0ac": "←",
+    "\uf0de": "⇒",
+    "\uf0db": "⇔",
+    "\uf0b4": "×",
+    "\uf0b8": "÷",
+    "\uf0d7": "·",
+    "\uf0ce": "∈",
+    "\uf0cf": "∉",
+}
+_PUA_RE = re.compile(r"[\ue000-\uf8ff]")
 _NORMAL_TOKEN_EXEMPT_RE = re.compile(
-    r"^(?:https?://\S+|www\.\S+|[0-9]+(?:[.,:/\-][0-9]+)*%?\*?|[A-Za-z]+\d{1,3}|[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[A-Za-z]{2,})$"
+    r"^(?:https?://\S+|www\.\S+|arXiv:[0-9.\u2019']+|\$[0-9]+(?:[.,][0-9]+)*[KMBT]?|[0-9]+(?:[.,:/\-][0-9]+)*%?\*?|[0-9]+[\-][A-Za-z][A-Za-z0-9]*|[A-Za-z]+\d{1,3}|\d+\.[A-Za-z]\d+(?:/[A-Za-z0-9.]+)?|\[Hình|họa\]:?|[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[A-Za-z]{2,})$",
+    flags=re.IGNORECASE,
 )
 _GARBLED_CMAP_CHAR_RE = re.compile(r"[0-9/<>;:@^_`~#$*)\]\[]")
 _BOILERPLATE_SKIP_RE = re.compile(
-    r"(?:source unknown\.?\s*all rights reserved|excluded from our creative commons|ocw\.mit\.edu/help/faq-fair-use|courtesy of .+ public domain)",
+    r"(?:source un[kl]nown\.?\s*all rights reserved"
+    r"|excluded from our creative commons"
+    r"|ocw\.mit\.edu/(?:help/faq-fair-use|terms)"
+    r"|for information about citing these materials"
+    r"|courtesy of .+ public domain)",
+    flags=re.IGNORECASE,
+)
+_LIST_MARKER_START_RE = re.compile(
+    r"^(?:[•\-\*\+\u2022\u25cf\u25aa–—]|\d{1,2}[\.\)]|[a-zA-Z][\.\)]|[IVX]{1,4}\.)\s+"
+)
+_HANGING_END_WORD_RE = re.compile(
+    r"\b(?:and|or|of|in|to|for|with|from|by|on|at|the|a|an|is|are|was|were|that|which|how|will|can|"
+    r"và|hoặc|của|trong|với|từ|cho|để|là|các|những|theo|trên|dưới|khi|nếu)$",
     flags=re.IGNORECASE,
 )
 
@@ -165,39 +195,128 @@ def extract_slide_terms_and_bilingual_pairs(raw_text: str) -> Dict[str, Any]:
     }
 
 
+def _normalize_slide_symbols(s: str) -> str:
+    """Chuyển ký hiệu Symbol/Wingdings (Private-Use Unicode) từ PDF PowerPoint sang Unicode chuẩn."""
+    if not s:
+        return ""
+    for src, dst in _PUA_SYMBOL_MAP.items():
+        if src in s:
+            s = s.replace(src, dst)
+    return _PUA_RE.sub("", s)
+
+
 def _strip_control_chars(s: str) -> str:
     if not s:
         return ""
-    return _CTRL_CHARS_RE.sub("", s)
+    return _normalize_slide_symbols(_CTRL_CHARS_RE.sub("", s))
+
+
+def _merge_wrapped_slide_lines(lines: List[str], is_pdf_block: bool = False) -> List[str]:
+    """
+    Gom các dòng bị ngắt mềm giữa chừng câu (đặc biệt khi kết thúc bằng dấu ',' hoặc dòng sau bắt đầu bằng chữ thường)
+    mà vẫn giữ riêng các mục bullet, mã nguồn, công thức và nhãn trục đơn ký tự (x, y, z).
+    """
+    if not lines:
+        return []
+    try:
+        from app.modules.lecture_notes.inline_block_aligner import is_strict_code_line
+    except Exception:
+        def is_strict_code_line(_s: str) -> bool:
+            return False
+
+    merged: List[str] = []
+    for raw_ln in lines:
+        raw_s = " ".join(_strip_control_chars(raw_ln).split()).strip()
+        if not raw_s:
+            continue
+        if not merged:
+            merged.append(raw_s)
+            continue
+
+        prev = merged[-1]
+        starts_list = bool(_LIST_MARKER_START_RE.match(raw_s)) or raw_s.startswith("[Hình minh họa]")
+        if starts_list or prev.startswith("[Hình minh họa]"):
+            merged.append(raw_s)
+            continue
+        # Giữ nguyên nhãn trục đơn ký tự (x, y, z) trên sơ đồ 3D
+        if len(raw_s) <= 1 or len(prev) <= 1:
+            merged.append(raw_s)
+            continue
+        if is_strict_code_line(prev) or is_strict_code_line(raw_s):
+            merged.append(raw_s)
+            continue
+
+        is_prev_title_slot = (len(merged) == 1 and not is_pdf_block)
+        # 1. Nối từ bị gạch nối cuối dòng (VD: "identi-" + "fying" -> "identifying")
+        if re.search(r"[a-zà-ỹ]-$", prev) and raw_s[0].islower() and len(prev) >= 3:
+            merged[-1] = prev[:-1] + raw_s
+            continue
+
+        ends_comma = prev.endswith(",")
+        ends_terminal = prev.endswith((".", "?", "!", ";", ":"))
+        starts_lower = raw_s[0].islower()
+        starts_clause_cont = starts_lower or raw_s[0].isdigit() or raw_s[0] in "($~%'\"“"
+        ends_hanging = bool(_HANGING_END_WORD_RE.search(prev))
+
+        should_merge = False
+        if ends_comma and (starts_clause_cont or is_pdf_block):
+            should_merge = True
+        elif not ends_terminal:
+            if is_prev_title_slot:
+                should_merge = ends_comma or ends_hanging or (starts_lower and len(prev) <= 75)
+            elif starts_lower or (is_pdf_block and ends_hanging):
+                should_merge = True
+
+        if should_merge:
+            merged[-1] = f"{prev} {raw_s}"
+        else:
+            merged.append(raw_s)
+
+    return merged
 
 
 def _is_garbled_pdf_page_text(raw_page_text: str) -> bool:
     """
     Phát hiện trang PDF bị lỗi font nhúng / thiếu bảng ToUnicode CMap (như slide MIT OCW qua Acrobat):
+    - Loại bỏ dòng footer bản quyền trước khi chấm để không pha loãng tiêu đề bị lỗi font (P26, P27).
     - Chứa ký tự điều khiển thô (\x01, \x0f, \x10, \x1b, \ufffd) >= 2 ký tự, HOẶC
-    - Tỷ lệ token bị trộn ký tự chữ và dấu/số dị dạng (kiểu P,)M<::)/16;9C@17) >= 28%.
+    - Có bất kỳ token không phải URL dài >= 10 ký tự bị trộn >= 3 ký tự mã hóa CMap, HOẶC
+    - Tỷ lệ token bị trộn ký tự chữ và dấu/số dị dạng >= 28%.
     """
     if not raw_page_text:
         return False
 
-    ctrl_count = len(_CTRL_CHARS_RE.findall(raw_page_text))
+    non_bp_lines = [
+        ln for ln in raw_page_text.splitlines()
+        if ln.strip() and not _BOILERPLATE_SKIP_RE.search(ln)
+    ]
+    cleaned_page = "\n".join(non_bp_lines)
+    if not cleaned_page:
+        return False
+
+    ctrl_count = len(_CTRL_CHARS_RE.findall(cleaned_page))
     if ctrl_count >= 2:
         return True
 
-    tokens = [tok.strip(".,;:!?\"'()") for tok in raw_page_text.split()]
+    tokens = [tok.strip(".,;:!?\"'()") for tok in cleaned_page.split()]
     candidates = [tok for tok in tokens if len(tok) >= 4]
-    if len(candidates) < 4:
+    if len(candidates) < 2:
         return False
 
     garbled_count = 0
     for tok in candidates:
         if _NORMAL_TOKEN_EXEMPT_RE.match(tok):
             continue
+        # Chuỗi dài không dấu cách bị dịch bảng ký tự (VD: "ªTPVSDFVOLOPXO...")
+        if len(tok) >= 28 and not tok.lower().startswith(("http://", "https://", "www.")):
+            upper_or_punct = sum(1 for ch in tok if ch.isupper() or (not ch.isalnum()))
+            if upper_or_punct / float(len(tok)) >= 0.60:
+                return True
         has_alpha = any("a" <= ch.lower() <= "z" for ch in tok)
         if not has_alpha:
             continue
-        if _GARBLED_CMAP_CHAR_RE.search(tok):
-            # Bỏ qua từ kỹ thuật hợp lệ kiểu Python/SQL/URL ngắn (VD: f(x), model_v2, CO2, ML/AI)
+        cmap_hits = len(_GARBLED_CMAP_CHAR_RE.findall(tok))
+        if cmap_hits > 0:
             if re.match(r"^[A-Za-z]+/[A-Za-z]+$", tok):
                 continue
             if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\(\)$", tok):
@@ -208,6 +327,10 @@ def _is_garbled_pdf_page_text(raw_page_text: str) -> bool:
                 continue
             if re.match(r"^[A-Za-z0-9\-]+\.[A-Za-z]{2,4}$", tok):
                 continue
+            # Chỉ đánh dấu garbled ngay khi token chứa ký tự đặc biệt CMap phi học thuật (ngoài chữ/số/gạch ngang/dấu chấm)
+            punct_cmap = sum(1 for ch in tok if ch in "<>;:@^_`~#$*)]\[/")
+            if len(tok) >= 10 and cmap_hits >= 3 and punct_cmap >= 2:
+                return True
             garbled_count += 1
 
     return (garbled_count / float(len(candidates))) >= 0.28
@@ -240,14 +363,20 @@ def _filter_garbled_lines_fallback(lines: List[str]) -> List[str]:
     return cleaned_out or ["[Trang chứa hình ảnh / font nhúng đặc biệt]"]
 
 
-def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -> List[str]:
+def _ocr_single_image_bytes_gemini(
+    client: Any,
+    image_bytes: bytes,
+    mime_type: str,
+    page_num: int,
+    include_diagram_caption: bool = True,
+) -> List[str]:
     from google.genai import types
     from app.llm.client import is_model_on_cooldown, record_model_error
 
-    # SHA-256 disk cache: cùng 1 trang PDF upload lại tốn 0.00s và 0 quota Gemini!
     cache_dir = Path(__file__).resolve().parents[2] / "cache" / "pdf_ocr"
-    img_hash = hashlib.sha256(jpeg_bytes).hexdigest()
-    cache_file = cache_dir / f"{img_hash}.json"
+    img_hash = hashlib.sha256(image_bytes).hexdigest()
+    suffix = "_v2" if include_diagram_caption else ""
+    cache_file = cache_dir / f"{img_hash}{suffix}.json"
     if cache_file.exists():
         try:
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -256,12 +385,25 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
         except Exception:
             pass
 
-    prompt = (
-        "Extract all readable text lines from this lecture slide image in reading order "
-        "(top to bottom: main heading first, then bullets, diagram labels, and short captions). "
-        "Return plain text lines only, one line per bullet or label, with NO markdown fences, NO commentary, "
-        "and NO page number. Skip tiny placeholder copyright / fair-use boilerplate notices."
-    )
+    if include_diagram_caption:
+        prompt = (
+            "Analyze this lecture slide / document image carefully:\n"
+            "1. Extract all readable headings, bullet points, table rows, and mathematical formulas "
+            "(using clean readable notation like y = wx + b, Δ = b^2 - 4ac, ∑, ≤, ≥, √) in top-to-bottom reading order. "
+            "Merge soft-wrapped lines belonging to the same sentence into ONE line.\n"
+            "2. If there is an educational diagram, chart, medical scan, workflow, or figure (not decorative logos), "
+            "append ONE concise summary line starting with '[Hình minh họa]: ' describing what it shows (match the slide language or Vietnamese).\n"
+            "3. Return plain text lines only, NO markdown fences, NO extra commentary, NO standalone page numbers, "
+            "and SKIP copyright/fair-use boilerplate notices."
+        )
+    else:
+        prompt = (
+            "Extract all readable text lines from this lecture slide image in reading order "
+            "(top to bottom: main heading first, then bullets, diagram labels, and short captions). "
+            "Return plain text lines only, one line per bullet or label, with NO markdown fences, NO commentary, "
+            "and NO page number. Skip tiny placeholder copyright / fair-use boilerplate notices."
+        )
+
     candidate_models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash"]
     last_err: Optional[Exception] = None
     for m_name in candidate_models:
@@ -271,7 +413,7 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
             resp = client.models.generate_content(
                 model=m_name,
                 contents=[
-                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg"),
                     prompt,
                 ],
                 config=types.GenerateContentConfig(temperature=0.0),
@@ -288,6 +430,7 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
                 if _BOILERPLATE_SKIP_RE.search(s):
                     continue
                 lines.append(s)
+            lines = _merge_wrapped_slide_lines(lines, is_pdf_block=False)
             if lines:
                 try:
                     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -305,22 +448,61 @@ def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -
     return []
 
 
-def _ocr_garbled_pdf_pages_gemini(doc: Any, page_numbers_1based: List[int]) -> Dict[int, List[str]]:
-    if not page_numbers_1based:
-        return {}
+def _ocr_single_pdf_page_gemini(client: Any, jpeg_bytes: bytes, page_num: int) -> List[str]:
+    return _ocr_single_image_bytes_gemini(
+        client=client,
+        image_bytes=jpeg_bytes,
+        mime_type="image/jpeg",
+        page_num=page_num,
+        include_diagram_caption=True,
+    )
+
+
+def _create_gemini_vision_client() -> Any:
     try:
         from app.core.config import settings
         if settings.LLM_PROVIDER.lower() == "mock" or not settings.GEMINI_API_KEY:
-            return {}
+            return None
         from google import genai
         from google.genai import types
 
-        client = genai.Client(
+        return genai.Client(
             api_key=settings.GEMINI_API_KEY,
             http_options=types.HttpOptions(timeout=60000),
         )
     except Exception as init_err:
         logger.warning(f"Gemini Vision OCR unavailable: {init_err}")
+        return None
+
+
+def _ocr_embedded_images_batch(items: List[tuple[int, bytes, str]]) -> Dict[int, List[str]]:
+    if not items:
+        return {}
+    client = _create_gemini_vision_client()
+    if client is None:
+        return {}
+
+    results: Dict[int, List[str]] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        futs = {
+            pool.submit(_ocr_single_image_bytes_gemini, client, blob, mime, pno, True): pno
+            for pno, blob, mime in items
+        }
+        for fut, pno in futs.items():
+            try:
+                ocr_lines = fut.result()
+                if ocr_lines:
+                    results[pno] = ocr_lines
+            except Exception as err:
+                logger.warning(f"Embedded image Vision OCR worker error on page {pno}: {err}")
+    return results
+
+
+def _ocr_garbled_pdf_pages_gemini(doc: Any, page_numbers_1based: List[int]) -> Dict[int, List[str]]:
+    if not page_numbers_1based:
+        return {}
+    client = _create_gemini_vision_client()
+    if client is None:
         return {}
 
     rendered: List[tuple[int, bytes]] = []
@@ -356,6 +538,7 @@ def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Sl
         for ln in lines
         if ln and _strip_control_chars(ln).strip()
     ]
+    clean_lines = _merge_wrapped_slide_lines(clean_lines, is_pdf_block=False)
     title = clean_lines[0] if clean_lines else f"{default_prefix} {page_idx}"
     bullets = clean_lines[1:] if len(clean_lines) > 1 else clean_lines
     raw_text = "\n".join(clean_lines)
@@ -372,7 +555,12 @@ def _build_slide_dict(page_idx: int, lines: List[str], default_prefix: str = "Sl
 
 
 def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Dict[str, Any]]:
-    """Đọc file PDF (từ đường dẫn hoặc bytes), tự động phát hiện & khôi phục trang lỗi CMap font bằng Gemini Vision OCR."""
+    """
+    Đọc file PDF (từ đường dẫn hoặc bytes):
+    - Chuẩn hóa ký hiệu Wingdings/Symbol & ghép dòng ngắt mềm / dấu phẩy.
+    - Lọc bỏ footer bản quyền MIT/OCW.
+    - Tự động gọi Gemini Vision (có cache SHA-256) cho trang lỗi font CMap HOẶC trang chủ yếu là ảnh/biểu đồ/ảnh chụp công thức.
+    """
     if isinstance(pdf_source, (bytes, bytearray)):
         doc = fitz.open(stream=bytes(pdf_source), filetype="pdf")
     elif isinstance(pdf_source, io.BytesIO):
@@ -381,28 +569,66 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
         doc = fitz.open(pdf_source)
 
     page_lines_raw: List[List[str]] = []
-    garbled_pages: List[int] = []
+    garbled_pages: set[int] = set()
+    visual_only_pages: List[int] = []
+    pages_to_ocr: List[int] = []
 
     for page_idx, page in enumerate(doc, start=1):
         blocks = sorted(page.get_text("blocks"), key=lambda b: (round(b[1], 1), round(b[0], 1)))
         lines: List[str] = []
         raw_chunks: List[str] = []
+        boilerplate_backup: List[str] = []
         for b in blocks:
             if b[6] == 0:
                 raw_chunks.append(b[4])
+                block_lines: List[str] = []
                 for line in b[4].splitlines():
                     cleaned = " ".join(_strip_control_chars(line).split()).strip()
-                    if cleaned and not cleaned.isdigit():
-                        lines.append(cleaned)
+                    if not cleaned or cleaned.isdigit():
+                        continue
+                    if _BOILERPLATE_SKIP_RE.search(cleaned):
+                        boilerplate_backup.append(cleaned)
+                        continue
+                    block_lines.append(cleaned)
+                lines.extend(_merge_wrapped_slide_lines(block_lines, is_pdf_block=True))
+
         raw_page_text = "\n".join(raw_chunks)
+        is_garbled = _is_garbled_pdf_page_text(raw_page_text)
+
+        # Tính tổng diện tích ảnh có ý nghĩa (bỏ logo/icon nhỏ < 4% diện tích trang)
+        rect_area = max(1.0, float(page.rect.width * page.rect.height))
+        img_area_ratio = 0.0
+        try:
+            for inf in page.get_image_info():
+                bb = inf.get("bbox")
+                if bb and len(bb) == 4:
+                    item_ratio = max(0.0, (bb[2] - bb[0]) * (bb[3] - bb[1])) / rect_area
+                    if item_ratio >= 0.04:
+                        img_area_ratio += item_ratio
+        except Exception:
+            img_area_ratio = 0.0
+
+        # Chỉ giữ dòng boilerplate nếu trang hoàn toàn trống VÀ không có ảnh lớn
+        if not lines and boilerplate_backup and img_area_ratio < 0.14:
+            lines = boilerplate_backup[:2]
+
         page_lines_raw.append(lines)
-        if _is_garbled_pdf_page_text(raw_page_text):
-            garbled_pages.append(page_idx)
+        clean_char_len = sum(len(x) for x in lines)
+
+        if is_garbled:
+            garbled_pages.add(page_idx)
+            pages_to_ocr.append(page_idx)
+        elif img_area_ratio >= 0.14 and len(lines) <= 2 and clean_char_len < 110 and len(visual_only_pages) < 18:
+            visual_only_pages.append(page_idx)
+            pages_to_ocr.append(page_idx)
 
     ocr_map: Dict[int, List[str]] = {}
-    if garbled_pages:
-        logger.info(f"Detected {len(garbled_pages)} PDF page(s) with broken font CMap/encoding: {garbled_pages}. Running Vision OCR...")
-        ocr_map = _ocr_garbled_pdf_pages_gemini(doc, garbled_pages)
+    if pages_to_ocr:
+        logger.info(
+            f"Running Vision OCR on {len(pages_to_ocr)} PDF page(s): "
+            f"garbled={sorted(garbled_pages)}, visual_only={visual_only_pages}"
+        )
+        ocr_map = _ocr_garbled_pdf_pages_gemini(doc, pages_to_ocr)
 
     slides: List[Dict[str, Any]] = []
     for page_idx, raw_lines in enumerate(page_lines_raw, start=1):
@@ -411,8 +637,19 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
                 final_lines = ocr_map[page_idx]
             else:
                 final_lines = _filter_garbled_lines_fallback(raw_lines)
+        elif page_idx in ocr_map and ocr_map[page_idx]:
+            # Trang chủ yếu là ảnh/biểu đồ: giữ tiêu đề sạch (nếu OCR chưa chứa nó) rồi nối nội dung + [Hình minh họa]
+            ocr_lines = ocr_map[page_idx]
+            if len(raw_lines) == 1:
+                head_norm = raw_lines[0].lower().strip()
+                if ocr_lines and (head_norm in ocr_lines[0].lower() or ocr_lines[0].lower() in head_norm):
+                    final_lines = ocr_lines
+                else:
+                    final_lines = [raw_lines[0]] + ocr_lines
+            else:
+                final_lines = ocr_lines
         else:
-            final_lines = raw_lines
+            final_lines = raw_lines or [f"[Trang {page_idx}: Nội dung hình ảnh / sơ đồ]"]
         slides.append(_build_slide_dict(page_idx, final_lines, default_prefix="Slide"))
 
     doc.close()
@@ -420,28 +657,60 @@ def extract_pdf_slide_deck(pdf_source: Union[str, bytes, io.BytesIO]) -> List[Di
 
 
 def extract_pptx_slide_deck(pptx_source: Union[str, bytes, io.BytesIO]) -> List[Dict[str, Any]]:
-    """Đọc file PPTX (từ đường dẫn hoặc bytes) và tách cấu trúc từng trang slide."""
+    """Đọc file PPTX (từ đường dẫn hoặc bytes), tách cấu trúc từng trang và OCR ảnh/biểu đồ lớn nếu slide ít chữ."""
     if isinstance(pptx_source, (bytes, bytearray)):
         prs = Presentation(io.BytesIO(pptx_source))
     else:
         prs = Presentation(pptx_source)
 
-    slides = []
+    raw_slides_lines: List[List[str]] = []
+    img_jobs: List[tuple[int, bytes, str]] = []
+
     for page_idx, slide in enumerate(prs.slides, start=1):
         title = (
             slide.shapes.title.text.strip()
             if (slide.shapes.title and slide.shapes.title.text)
             else f"Slide {page_idx}"
         )
-        lines = []
+        lines: List[str] = []
         if title:
-            lines.append(" ".join(title.split()).strip())
+            lines.append(" ".join(_strip_control_chars(title).split()).strip())
+
+        best_blob: Optional[bytes] = None
+        best_mime = "image/png"
         for shape in slide.shapes:
             if shape.has_text_frame:
                 for para in shape.text_frame.paragraphs:
-                    cleaned = " ".join(para.text.split()).strip()
+                    cleaned = " ".join(_strip_control_chars(para.text).split()).strip()
                     if cleaned and not cleaned.isdigit() and cleaned != lines[0]:
                         lines.append(cleaned)
+            else:
+                try:
+                    img = getattr(shape, "image", None)
+                    if img is not None and img.blob and len(img.blob) >= 18000:
+                        if best_blob is None or len(img.blob) > len(best_blob):
+                            best_blob = img.blob
+                            best_mime = img.content_type or "image/png"
+                except Exception:
+                    pass
+
+        body_len = sum(len(x) for x in lines if x != f"Slide {page_idx}")
+        if best_blob is not None and body_len < 90 and len(img_jobs) < 12:
+            img_jobs.append((page_idx, best_blob, best_mime))
+        raw_slides_lines.append(lines)
+
+    ocr_map = _ocr_embedded_images_batch(img_jobs) if img_jobs else {}
+    slides = []
+    for page_idx, lines in enumerate(raw_slides_lines, start=1):
+        extra = ocr_map.get(page_idx) or []
+        if extra:
+            if len(lines) == 1 and lines[0] == f"Slide {page_idx}":
+                lines = extra
+            else:
+                existing_low = {ln.lower() for ln in lines}
+                for ex in extra:
+                    if ex.lower() not in existing_low:
+                        lines.append(ex)
         slides.append(_build_slide_dict(page_idx, lines, default_prefix="Slide"))
 
     return slides
@@ -665,21 +934,44 @@ def extract_docx_slide_deck(docx_source: Union[str, bytes, io.BytesIO]) -> List[
         doc = Document(docx_source)
 
     sections: List[List[str]] = []
+    section_img_blobs: List[List[tuple[bytes, str]]] = []
     current_lines: List[str] = []
+    current_imgs: List[tuple[bytes, str]] = []
+    _draw_ns = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    _rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+    def _collect_paragraph_images(elem) -> List[tuple[bytes, str]]:
+        found: List[tuple[bytes, str]] = []
+        for blip in elem.iter(f"{{{_draw_ns}}}blip"):
+            rid = blip.attrib.get(f"{{{_rel_ns}}}embed")
+            if rid and rid in doc.part.related_parts:
+                try:
+                    part = doc.part.related_parts[rid]
+                    blob = part.blob
+                    if blob and len(blob) >= 18000:
+                        found.append((blob, part.content_type or "image/png"))
+                except Exception:
+                    pass
+        return found
 
     def _flush_current():
-        nonlocal current_lines
-        if current_lines:
+        nonlocal current_lines, current_imgs
+        if current_lines or current_imgs:
             sections.append(current_lines)
+            section_img_blobs.append(current_imgs)
             current_lines = []
+            current_imgs = []
 
     body = doc.element.body
     for child in body:
         ltag = _local_tag(child)
         if ltag == "p":
             meta = _extract_paragraph_text_and_meta(child)
-            if meta["has_page_break"] and current_lines:
+            if meta["has_page_break"] and (current_lines or current_imgs):
                 _flush_current()
+            p_imgs = _collect_paragraph_images(child)
+            if p_imgs:
+                current_imgs.extend(p_imgs)
             if not meta["lines"]:
                 continue
 
@@ -716,10 +1008,26 @@ def extract_docx_slide_deck(docx_source: Union[str, bytes, io.BytesIO]) -> List[
 
     _flush_current()
 
+    img_jobs: List[tuple[int, bytes, str]] = []
+    for idx, (sec_lines, imgs) in enumerate(zip(sections, section_img_blobs), start=1):
+        text_len = sum(len(x) for x in sec_lines)
+        if imgs and text_len < 90 and len(img_jobs) < 10:
+            best_blob, best_mime = max(imgs, key=lambda pair: len(pair[0]))
+            img_jobs.append((idx, best_blob, best_mime))
+    ocr_map = _ocr_embedded_images_batch(img_jobs) if img_jobs else {}
+
     # Nếu tài liệu chỉ có 1 dòng ngắn duy nhất (VD: 1 đề bài toán ngắn), tách tên đề bài và nội dung để luôn có heading + nội dung
     slides: List[Dict[str, Any]] = []
     for idx, sec_lines in enumerate(sections, start=1):
         normalized_lines = list(sec_lines)
+        extra_ocr = ocr_map.get(idx) or []
+        if extra_ocr:
+            existing_low = {ln.lower() for ln in normalized_lines}
+            for ex in extra_ocr:
+                if ex.lower() not in existing_low:
+                    normalized_lines.append(ex)
+        if not normalized_lines:
+            continue
         if len(normalized_lines) == 1 and len(normalized_lines[0]) >= 65:
             single = normalized_lines[0]
             colon_pos = single.find(":")

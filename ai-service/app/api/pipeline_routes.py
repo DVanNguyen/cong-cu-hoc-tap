@@ -290,6 +290,8 @@ def feynman_voice_check_endpoint(
     document_title: str = Form("Tài liệu học tập"),
     course_title: str = Form("Đại học"),
     language: str = Form("auto"),
+    focus_start_page: Optional[int] = Form(None),
+    focus_end_page: Optional[int] = Form(None),
 ):
     from app.modules.lecture_notes.note_synthesizer import evaluate_feynman_explanation
     from app.services.slide_extractor import extract_slide_terms_and_bilingual_pairs
@@ -304,8 +306,48 @@ def feynman_voice_check_endpoint(
         tmp_audio_path = tmp.name
 
     try:
-        terms_info = extract_slide_terms_and_bilingual_pairs(doc_clean)
-        slide_terms = (terms_info.get("domain_terms") or [])[:35]
+        from app.modules.lecture_notes.note_synthesizer import _parse_feynman_document_pages
+
+        pages = _parse_feynman_document_pages(doc_clean)
+        if pages and (focus_start_page is not None or focus_end_page is not None):
+            p_min = pages[0]["page"]
+            p_max = pages[-1]["page"]
+            lo = max(p_min, int(focus_start_page or p_min))
+            hi = min(p_max, int(focus_end_page or p_max))
+            if lo > hi:
+                lo, hi = hi, lo
+            scoped_pages = [p for p in pages if lo <= p["page"] <= hi] or pages
+            asr_context_text = "\n".join(f"[Trang {p['page']}] {p['text']}" for p in scoped_pages)
+            slide_terms = (extract_slide_terms_and_bilingual_pairs(asr_context_text).get("domain_terms") or [])[:40]
+        elif len(pages) > 6:
+            per_page_budget = max(60, 3400 // len(pages))
+            asr_context_text = "\n".join(
+                f"[Trang {p['page']}] {p['text'][:per_page_budget]}" for p in pages
+            )
+            # Lấy thuật ngữ vòng tròn (round-robin) đều khắp các trang thay vì cắt alphabetical ở 35 từ đầu
+            per_page_terms = [
+                extract_slide_terms_and_bilingual_pairs(p["text"]).get("domain_terms") or []
+                for p in pages
+            ]
+            sampled_terms: List[str] = []
+            seen_low = set()
+            max_rounds = max((len(t) for t in per_page_terms), default=0)
+            for r_idx in range(max_rounds):
+                for t_list in per_page_terms:
+                    if r_idx < len(t_list):
+                        cand = t_list[r_idx]
+                        if cand.lower() not in seen_low:
+                            seen_low.add(cand.lower())
+                            sampled_terms.append(cand)
+                            if len(sampled_terms) >= 40:
+                                break
+                if len(sampled_terms) >= 40:
+                    break
+            slide_terms = sampled_terms
+        else:
+            asr_context_text = doc_clean
+            terms_info = extract_slide_terms_and_bilingual_pairs(doc_clean)
+            slide_terms = (terms_info.get("domain_terms") or [])[:40]
 
         asr_engine = get_asr_engine()
         segments, metadata = asr_engine.transcribe_with_metadata(
@@ -313,7 +355,7 @@ def feynman_voice_check_endpoint(
             slide_terms=slide_terms,
             course_title=course_title or document_title,
             language=language or "auto",
-            slide_context_text=doc_clean,
+            slide_context_text=asr_context_text,
         )
         student_transcript = " ".join(s.get("text", "").strip() for s in segments if s.get("text", "").strip()).strip()
         if not student_transcript:
@@ -327,6 +369,9 @@ def feynman_voice_check_endpoint(
             student_transcript=student_transcript,
             document_title=document_title,
             course_title=course_title,
+            segments=segments,
+            focus_start_page=focus_start_page,
+            focus_end_page=focus_end_page,
         )
         total_duration = float(metadata.get("duration_sec", 0.0) or 0.0)
         if total_duration == 0.0 and segments:
@@ -343,6 +388,12 @@ def feynman_voice_check_endpoint(
             "gaps_or_misconceptions": [gp.model_dump() for gp in eval_res.gaps_or_misconceptions],
             "socratic_question": eval_res.socratic_question,
             "socratic_hint_answer": eval_res.socratic_hint_answer,
+            "covered_slides": eval_res.covered_slides,
+            "total_slides": eval_res.total_slides,
+            "coverage_percent": eval_res.coverage_percent,
+            "scope_mode": eval_res.scope_mode,
+            "uncovered_hint": eval_res.uncovered_hint,
+            "covered_document_excerpt": eval_res.covered_document_excerpt,
         }
     finally:
         if os.path.exists(tmp_audio_path):
