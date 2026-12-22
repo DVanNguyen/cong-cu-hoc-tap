@@ -448,7 +448,8 @@ def feynman_oral_followup_endpoint(
 class GenerateQuizPipelineRequest(BaseModel):
     course_title: str = "Đại học"
     lecture_title: str = "Bài giảng"
-    question_count: int = 5
+    question_count: int = 10
+    cognitive_level: str = "exam_standard"
     slides: List[Dict[str, Any]] = []
     saved_terms: List[str] = []
 
@@ -463,6 +464,7 @@ def generate_quiz_pipeline_endpoint(req: GenerateQuizPipelineRequest):
         slides_payload=req.slides,
         saved_terms=req.saved_terms,
         question_count=req.question_count,
+        cognitive_level=req.cognitive_level,
     )
     return {
         "quiz_title": res.quiz_title,

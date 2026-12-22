@@ -134,6 +134,7 @@ class GeminiLLMClient(BaseLLMClient):
         from google.genai import types
         config = types.GenerateContentConfig(
             temperature=0.15,
+            max_output_tokens=8192,
             response_mime_type="application/json",
             response_schema=schema,
         )

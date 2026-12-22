@@ -932,17 +932,34 @@ Hãy chấm câu trả lời vòng {turn_number}, cập nhật điểm tổng th
 
 
 # ==============================================================================
-# 5. SINH BỘ ĐỀ TRẮC NGHIỆM ÔN TẬP TỪ BÀI HỌC (COURSE QUIZ BANK)
+# 5. SINH BỘ ĐỀ TRẮC NGHIỆM ÔN TẬP TỪ BÀI HỌC / CẢ MÔN (BATCHED + BLOOM + HEATMAP)
 # ==============================================================================
+QUIZ_BATCH_SIZE = 15
+
+COGNITIVE_TIER_LABELS = {
+    "comprehension": "Thông hiểu (khái niệm, định nghĩa, phân biệt thuật ngữ cốt lõi)",
+    "application": "Vận dụng (tình huống áp dụng, đọc đoạn code/truy vấn/công thức chọn kết quả)",
+    "high_application": "Vận dụng cao (câu bẫy tư duy, phân tích lỗi, so sánh đánh đổi kỹ thuật, tổng hợp nhiều trang)",
+}
+
+COGNITIVE_TIER_RANK = {
+    "comprehension": 0,
+    "application": 1,
+    "high_application": 2,
+}
+
+
 class GeneratedQuizQuestion(BaseModel):
+    ref_id: int = Field(default=1, description="Mã REF_ID nguyên dương của trang tài liệu dùng để ra câu hỏi")
     question_text: str = Field(description="Câu hỏi trắc nghiệm rõ ràng, sát nội dung bài học")
     options: List[str] = Field(description="Đúng 4 phương án trả lời ngắn gọn, phân biệt rõ, KHÔNG kèm tiền tố 'A. ', 'B. '")
     correct_index: int = Field(ge=0, le=3, description="Chỉ số đáp án đúng từ 0 đến 3")
     explanation: str = Field(description="Giải thích ngắn gọn 1-2 câu vì sao đáp án đó đúng")
     slide_number: int = Field(default=1, description="Số trang slide/phần tài liệu liên quan nhất")
-    difficulty_tag: Literal["core", "application", "exam_trap"] = Field(
-        default="core",
-        description="core: kiến thức cốt lõi; application: vận dụng/giải bài; exam_trap: bẫy hay ra thi"
+    lecture_id: Optional[int] = Field(default=None, description="ID bài giảng nguồn (tự gán theo REF_ID)")
+    difficulty_tag: Literal["comprehension", "application", "high_application", "core", "exam_trap"] = Field(
+        default="comprehension",
+        description="comprehension: Thông hiểu; application: Vận dụng; high_application: Vận dụng cao",
     )
 
 
@@ -951,17 +968,59 @@ class GeneratedLectureQuizResult(BaseModel):
     questions: List[GeneratedQuizQuestion] = Field(description="Danh sách câu hỏi trắc nghiệm 4 lựa chọn")
 
 
-QUIZ_GEN_SYSTEM_INSTRUCTION = """Bạn là giảng viên ra đề kiểm tra đại học chuyên nghiệp.
-Đầu vào là toàn bộ nội dung 1 bài học (slide/tài liệu gốc, ghi chú giải thích AI, đánh dấu các mục sinh viên CHƯA HIỂU và thuật ngữ đã lưu trong Từ điển sống).
+QUIZ_GEN_SYSTEM_INSTRUCTION = """Bạn là giảng viên ra đề thi đại học chuyên nghiệp theo thang nhận thức Bloom.
+Đầu vào là các trang slide/tài liệu của 1 hoặc nhiều bài học trong môn (mỗi trang có mã `[REF_ID=k]`), ghi chú giải thích AI, đánh dấu các mục `[VÙNG ĐỎ HEATMAP]` / `[CHƯA HIỂU]` và thuật ngữ đã lưu trong Từ điển sống.
 
 Yêu cầu bắt buộc:
-1. Sinh đúng số lượng câu hỏi trắc nghiệm được yêu cầu, bao quát kiến thức trọng tâm của bài.
-2. Ưu tiên đặt câu hỏi xoáy vào các phần `[CHƯA HIỂU]`, công thức/bài tập vận dụng (`application`) và các bẫy hay gặp khi thi (`exam_trap`).
+1. Sinh ĐÚNG số lượng câu hỏi được yêu cầu và tuân thủ đúng tỷ lệ mức độ nhận thức (`comprehension`, `application`, `high_application`) cho lô câu hỏi hiện tại.
+2. Ưu tiên cao cho các mục `[VÙNG ĐỎ HEATMAP]` / `[CHƯA HIỂU]`.
 3. Mỗi câu có ĐÚNG 4 phương án trả lời hợp lý, cùng độ dài tương đương nhau (không để đáp án đúng quá lộ liễu). KHÔNG tự thêm tiền tố `A.`, `B.`, `C.`, `D.` vào chuỗi option.
 4. `correct_index` phải chính xác tuyệt đối (0..3), đa dạng vị trí đáp án đúng (không dồn hết về 0).
 5. `explanation` giải thích mạch lạc căn cứ vào nội dung bài học.
-6. `slide_number` phải khớp đúng với một số trang có thật trong bài giảng đầu vào.
+6. `ref_id` và `slide_number` phải khớp đúng với một trang có thật `[REF_ID=k]` trong đầu vào.
+7. Tuyệt đối KHÔNG lặp lại ý hoặc viết lại na ná các câu hỏi trong danh sách đã sinh ở lô trước (nếu có).
 """
+
+
+def _normalize_cognitive_tag(tag: Optional[str], fallback: str = "comprehension") -> str:
+    raw = str(tag or "").strip().lower()
+    if raw == "core":
+        return "comprehension"
+    if raw == "exam_trap":
+        return "high_application"
+    if raw in {"comprehension", "application", "high_application"}:
+        return raw
+    return fallback if fallback in {"comprehension", "application", "high_application"} else "comprehension"
+
+
+def _build_cognitive_plan(target_n: int, cognitive_level: str) -> List[str]:
+    clamped = max(3, min(45, int(target_n or 10)))
+    mode = str(cognitive_level or "exam_standard").strip().lower()
+    if mode in {"comprehension", "application", "high_application"}:
+        return [mode] * clamped
+    n_comp = round(clamped * 0.40)
+    n_high = round(clamped * 0.20)
+    n_app = max(0, clamped - n_comp - n_high)
+    return (["comprehension"] * n_comp) + (["application"] * n_app) + (["high_application"] * n_high)
+
+
+def _question_stem_tokens(text: str) -> set[str]:
+    cleaned = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    return {tok for tok in cleaned.split() if len(tok) >= 2}
+
+
+def _is_near_duplicate_stem(stem: str, seen_token_sets: List[set[str]], threshold: float = 0.82) -> bool:
+    cur = _question_stem_tokens(stem)
+    if not cur:
+        return False
+    for prev in seen_token_sets:
+        if not prev:
+            continue
+        inter = len(cur & prev)
+        union = len(cur | prev)
+        if union > 0 and (inter / union) >= threshold:
+            return True
+    return False
 
 
 def _normalize_quiz_options(options: List[str], correct_index: int) -> tuple[List[str], int]:
@@ -983,116 +1042,324 @@ def _normalize_quiz_options(options: List[str], correct_index: int) -> tuple[Lis
     return cleaned[:4], max(0, min(len(cleaned) - 1, idx))
 
 
+def _format_slide_entry_for_prompt(entry: dict) -> str:
+    ref_id = int(entry["ref_id"])
+    p_num = int(entry.get("slide_number", 1))
+    title = str(entry.get("title", f"Trang {p_num}")).strip()
+    lec_title = str(entry.get("lecture_title", "")).strip()
+    lec_prefix = f"[{lec_title}] " if lec_title else ""
+    text = str(entry.get("text", "")).strip()
+    notes = entry.get("notes", []) or []
+    heat_score = int(entry.get("heat_score", 0) or 0)
+    heat_reasons = entry.get("heat_reasons", []) or []
+    is_confused = bool(entry.get("is_confused", False))
+
+    if heat_score >= 28:
+        reason_str = f": {', '.join(str(r) for r in heat_reasons[:3])}" if heat_reasons else ""
+        flag = f" [VÙNG ĐỎ HEATMAP {heat_score}° - ƯU TIÊN RA CÂU HỎI{reason_str}]"
+    elif is_confused:
+        flag = " [CHƯA HIỂU - ƯU TIÊN RA CÂU HỎI]"
+    else:
+        flag = ""
+
+    parts = [f"### [REF_ID={ref_id}] {lec_prefix}Trang {p_num}: {title}{flag}"]
+    if text:
+        parts.append(f"Nội dung: {text[:450]}")
+    if notes:
+        joined_notes = "\n  - ".join(str(n).strip()[:200] for n in notes[:3] if str(n).strip())
+        if joined_notes:
+            parts.append(f"Ghi chú chuyên sâu:\n  - {joined_notes}")
+    return "\n".join(parts)
+
+
+def _build_cognitive_fallback_questions(
+    lecture_title: str,
+    ordered_slides: List[dict],
+    needed_tags: List[str],
+    seen_stems: List[str],
+    seen_token_sets: List[set[str]],
+    start_offset: int = 0,
+) -> List[GeneratedQuizQuestion]:
+    if not ordered_slides:
+        ordered_slides = [
+            {
+                "ref_id": 1,
+                "lecture_id": None,
+                "lecture_title": lecture_title or "Bài học",
+                "slide_number": 1,
+                "title": lecture_title or "Nội dung bài học",
+                "text": lecture_title or "Kiến thức trọng tâm",
+                "notes": [],
+                "is_confused": False,
+            }
+        ]
+
+    comp_templates = [
+        "Nhận định nào sau đây phản ánh đúng nhất khái niệm trọng tâm tại {loc} ({title})?",
+        "Nội dung chính được nhấn mạnh trong {loc} về chủ đề \"{title}\" là gì?",
+        "Khi phân biệt kiến thức ở {loc} ({title}), phát biểu nào sau đây chính xác?",
+    ]
+    app_templates = [
+        "Trong tình huống thực tế áp dụng nội dung {loc} ({title}), lựa chọn nào hợp lý nhất?",
+        "Nếu vận dụng nguyên lý nêu tại {loc} ({title}) để xử lý bài toán, kết luận nào đúng?",
+        "Áp dụng quy tắc/công thức ở {loc} ({title}), bước hoặc kết quả nào chính xác nhất?",
+    ]
+    high_templates = [
+        "Phân tích lỗi thường gặp liên quan đến {loc} ({title}): nhận định nào dễ gây bẫy nhưng vẫn ĐÚNG?",
+        "Khi đánh giá ưu/nhược điểm và điều kiện biên tại {loc} ({title}), phương án nào chính xác?",
+        "Tổng hợp từ {loc} ({title}), điều kiện nào bắt buộc phải giữ để tránh kết luận sai?",
+    ]
+
+    result: List[GeneratedQuizQuestion] = []
+    n_slides = len(ordered_slides)
+
+    for i, tag in enumerate(needed_tags):
+        sl = ordered_slides[(start_offset + i) % n_slides]
+        ref_id = int(sl.get("ref_id", 1))
+        lec_id = sl.get("lecture_id")
+        lec_title = str(sl.get("lecture_title", "")).strip()
+        p_num = max(1, int(sl.get("slide_number", 1)))
+        s_title = str(sl.get("title", f"Trang {p_num}")).strip()[:100]
+        loc = f"Trang {p_num} ({lec_title})" if lec_title else f"Trang {p_num}"
+
+        note_list = [str(n).strip() for n in (sl.get("notes") or []) if str(n).strip()]
+        text_lines = [ln.strip() for ln in str(sl.get("text", "")).splitlines() if ln.strip()]
+        hint_pool = note_list + text_lines
+        if hint_pool:
+            summary_snippet = hint_pool[(start_offset + i) % len(hint_pool)][:145]
+        else:
+            summary_snippet = s_title
+
+        tmpl_list = {
+            "application": app_templates,
+            "high_application": high_templates,
+        }.get(tag, comp_templates)
+
+        round_no = (start_offset + i) // max(1, n_slides)
+        stem = tmpl_list[(start_offset + i) % len(tmpl_list)].format(loc=loc, title=s_title)
+        if _is_near_duplicate_stem(stem, seen_token_sets, threshold=0.88):
+            stem = f"{stem} (Ý #{round_no + 1}.{i + 1})"
+
+        opts = [
+            summary_snippet,
+            f"Chỉ áp dụng khi loại bỏ hoàn toàn các giả thiết nêu tại {loc}",
+            f"Trái ngược với quy tắc gốc của chủ đề {s_title}",
+            f"Không liên quan đến nội dung đang xét trong bài {lec_title or lecture_title}",
+        ]
+        shift = (start_offset + i) % 4
+        rotated = opts[-shift:] + opts[:-shift] if shift else opts
+
+        seen_stems.append(stem)
+        seen_token_sets.append(_question_stem_tokens(stem))
+        result.append(
+            GeneratedQuizQuestion(
+                ref_id=ref_id,
+                question_text=stem,
+                options=rotated,
+                correct_index=shift,
+                explanation=f"Căn cứ nội dung {loc}: {summary_snippet}",
+                slide_number=p_num,
+                lecture_id=int(lec_id) if lec_id is not None else None,
+                difficulty_tag=tag,
+            )
+        )
+    return result
+
+
 def generate_lecture_quiz(
     course_title: str,
     lecture_title: str,
     slides_payload: List[dict],
     saved_terms: Optional[List[str]] = None,
-    question_count: int = 6,
+    question_count: int = 10,
+    cognitive_level: str = "exam_standard",
 ) -> GeneratedLectureQuizResult:
     """
-    Sinh bộ đề trắc nghiệm 4 đáp án bám sát nội dung bài học, ghi chú AI, mục Chưa hiểu và thuật ngữ Từ điển.
+    Sinh bộ đề trắc nghiệm 4 đáp án (tối đa 45 câu), tự động chia lô <= 15 câu/lần
+    để chống vỡ JSON & chống lặp ý, phân bổ theo thang Bloom & ưu tiên vùng đỏ Heatmap.
     """
-    target_n = max(3, min(15, int(question_count or 6)))
-    valid_pages = sorted({int(s.get("slide_number", 1)) for s in (slides_payload or []) if int(s.get("slide_number", 1)) > 0}) or [1]
+    target_n = max(3, min(45, int(question_count or 10)))
+    norm_mode = str(cognitive_level or "exam_standard").strip().lower()
+    if norm_mode not in {"exam_standard", "comprehension", "application", "high_application"}:
+        norm_mode = "exam_standard"
 
-    context_blocks: List[str] = []
-    for s in (slides_payload or [])[:25]:
-        p_num = int(s.get("slide_number", 1))
-        title = str(s.get("title", f"Trang {p_num}")).strip()
-        text = str(s.get("text", "")).strip()
-        notes = s.get("notes", []) or []
-        is_confused = bool(s.get("is_confused", False))
-        flag = " [CHƯA HIỂU - ƯU TIÊN RA CÂU HỎI]" if is_confused else ""
-        parts = [f"### Trang {p_num}: {title}{flag}"]
-        if text:
-            parts.append(f"Nội dung: {text[:500]}")
-        if notes:
-            joined_notes = "\n  - ".join(str(n).strip()[:220] for n in notes[:4] if str(n).strip())
-            if joined_notes:
-                parts.append(f"Ghi chú chuyên sâu:\n  - {joined_notes}")
-        context_blocks.append("\n".join(parts))
+    planned_tags = _build_cognitive_plan(target_n, norm_mode)
 
-    combined_context = "\n\n".join(context_blocks)
-    if len(combined_context) > 9000:
-        combined_context = combined_context[:9000] + "\n..."
+    # Gán REF_ID xác định 1..N cho mọi slide đầu vào (hỗ trợ nhiều bài giảng cùng môn)
+    indexed_slides: List[dict] = []
+    ref_map: Dict[int, dict] = {}
+    lec_slide_map: Dict[tuple[Optional[int], int], dict] = {}
+    slide_num_map: Dict[int, dict] = {}
+    for idx, raw_s in enumerate(slides_payload or [], start=1):
+        entry = dict(raw_s)
+        entry["ref_id"] = idx
+        entry["slide_number"] = max(1, int(entry.get("slide_number", 1) or 1))
+        entry["heat_score"] = int(entry.get("heat_score", 0) or 0)
+        lec_id = entry.get("lecture_id")
+        entry["lecture_id"] = int(lec_id) if lec_id is not None else None
+        indexed_slides.append(entry)
+        ref_map[idx] = entry
+        lec_slide_map[(entry["lecture_id"], entry["slide_number"])] = entry
+        slide_num_map.setdefault(entry["slide_number"], entry)
+
+    hot_slides = sorted(
+        [s for s in indexed_slides if s["heat_score"] >= 28 or bool(s.get("is_confused", False))],
+        key=lambda s: (s["heat_score"], 1 if s.get("is_confused") else 0),
+        reverse=True,
+    )
+    hot_ref_ids = {s["ref_id"] for s in hot_slides}
+    regular_slides = [
+        s for s in indexed_slides
+        if s["ref_id"] not in hot_ref_ids and (str(s.get("text", "")).strip() or s.get("notes"))
+    ]
+    if not regular_slides and not hot_slides and indexed_slides:
+        regular_slides = list(indexed_slides)
+
+    all_candidate_slides = hot_slides + regular_slides
     terms_str = ", ".join(str(t).strip() for t in (saved_terms or [])[:25] if str(t).strip()) or "(không có)"
 
-    prompt = f"""Môn học: {course_title or "Đại học"}
-Bài học: {lecture_title or "Bài giảng"}
-Số lượng câu hỏi cần tạo: {target_n} câu
-Các số trang hợp lệ: {valid_pages}
-Thuật ngữ sinh viên đang học trong Từ điển sống: {terms_str}
+    # Chia lô tối đa 15 câu/lần
+    batches: List[List[str]] = [
+        planned_tags[i : i + QUIZ_BATCH_SIZE]
+        for i in range(0, len(planned_tags), QUIZ_BATCH_SIZE)
+    ]
 
-[TOÀN BỘ NỘI DUNG & GHI CHÚ BÀI HỌC]:
-{combined_context or lecture_title}
+    all_questions: List[GeneratedQuizQuestion] = []
+    seen_stems: List[str] = []
+    seen_token_sets: List[set[str]] = []
+    resolved_quiz_title = ""
 
-Hãy sinh bộ đề trắc nghiệm gồm đúng {target_n} câu chất lượng cao theo JSON schema yêu cầu.
-"""
-    try:
-        llm = get_llm_client()
-        raw_res = llm.generate_structured(
-            prompt,
-            GeneratedLectureQuizResult,
-            system_instruction=QUIZ_GEN_SYSTEM_INSTRUCTION,
-        )
-        normalized_qs: List[GeneratedQuizQuestion] = []
-        for q in (raw_res.questions or [])[:target_n]:
-            opts, c_idx = _normalize_quiz_options(q.options, q.correct_index)
-            p_num = int(q.slide_number or valid_pages[0])
-            if p_num not in valid_pages:
-                p_num = valid_pages[0]
-            normalized_qs.append(
-                GeneratedQuizQuestion(
-                    question_text=q.question_text.strip(),
-                    options=opts,
-                    correct_index=c_idx,
-                    explanation=(q.explanation or "Xem lại nội dung trọng tâm tại trang tài liệu tham chiếu.").strip(),
-                    slide_number=p_num,
-                    difficulty_tag=q.difficulty_tag if q.difficulty_tag in {"core", "application", "exam_trap"} else "core",
-                )
-            )
-        if not normalized_qs:
-            raise ValueError("LLM returned empty quiz questions")
-        return GeneratedLectureQuizResult(
-            quiz_title=(raw_res.quiz_title or f"Ôn tập: {lecture_title}").strip()[:180],
-            questions=normalized_qs,
-        )
-    except Exception as e:
-        logger.error(f"Lỗi generate_lecture_quiz: {e}")
-        # Fallback xác định từ nội dung slide/ghi chú để tính năng luôn hoạt động kể cả khi ngoại tuyến
-        fallback_qs: List[GeneratedQuizQuestion] = []
-        source_items = [s for s in (slides_payload or []) if str(s.get("text", "")).strip() or s.get("notes")]
-        if not source_items:
-            source_items = [{"slide_number": 1, "title": lecture_title or "Nội dung bài học", "text": lecture_title or "Kiến thức trọng tâm", "notes": []}]
-        for idx in range(min(target_n, max(3, len(source_items)))):
-            sl = source_items[idx % len(source_items)]
-            p_num = int(sl.get("slide_number", 1))
-            s_title = str(sl.get("title", f"Trang {p_num}")).strip()[:120]
-            note_hint = (sl.get("notes") or [""])[0] if sl.get("notes") else str(sl.get("text", "")).splitlines()[0]
-            summary_snippet = str(note_hint).strip()[:140] or s_title
-            opts = [
-                summary_snippet,
-                f"Chỉ áp dụng khi bỏ qua nội dung của {s_title}",
-                f"Không liên quan đến chủ đề {lecture_title or 'bài học'}",
-                "Là nhận định phủ định toàn bộ kiến thức trong trang này",
+    for b_idx, batch_tags in enumerate(batches):
+        batch_len = len(batch_tags)
+
+        # Cửa sổ slide luân phiên theo lô để phủ đều các bài giảng trong đề 30-45 câu
+        selected_hot = hot_slides[:16]
+        if regular_slides:
+            reg_window_size = min(16, len(regular_slides))
+            start_pos = (b_idx * 12) % len(regular_slides)
+            selected_reg = [
+                regular_slides[(start_pos + k) % len(regular_slides)]
+                for k in range(reg_window_size)
             ]
-            # Xoay vị trí đáp án đúng để không dồn hết vào A
-            shift = idx % 4
-            rotated = opts[-shift:] + opts[:-shift] if shift else opts
-            fallback_qs.append(
-                GeneratedQuizQuestion(
-                    question_text=f"Nhận định nào sau đây phản ánh đúng nhất kiến thức trọng tâm ở Trang {p_num} ({s_title})?",
-                    options=rotated,
-                    correct_index=shift,
-                    explanation=f"Theo nội dung Trang {p_num}: {summary_snippet}",
-                    slide_number=p_num,
-                    difficulty_tag="exam_trap" if sl.get("is_confused") else "core",
-                )
+        else:
+            selected_reg = []
+
+        batch_slides = selected_hot + selected_reg
+        if not batch_slides:
+            batch_slides = indexed_slides[:20]
+
+        valid_ref_ids = [int(s["ref_id"]) for s in batch_slides]
+        context_str = "\n\n".join(_format_slide_entry_for_prompt(s) for s in batch_slides)
+        if len(context_str) > 9500:
+            context_str = context_str[:9500] + "\n..."
+
+        tier_counts: Dict[str, int] = {}
+        for t in batch_tags:
+            tier_counts[t] = tier_counts.get(t, 0) + 1
+        tier_lines = [
+            f"- {tier_counts[t]} câu `{t}`: {COGNITIVE_TIER_LABELS[t]}"
+            for t in ("comprehension", "application", "high_application")
+            if tier_counts.get(t, 0) > 0
+        ]
+        tier_instruction = "\n".join(tier_lines)
+
+        dedup_block = ""
+        if seen_stems:
+            listed = "\n".join(f"  {k + 1}. {st[:110]}" for k, st in enumerate(seen_stems[-35:]))
+            dedup_block = (
+                "\n[DANH SÁCH CÂU HỎI ĐÃ SINH Ở LÔ TRƯỚC — TUYỆT ĐỐI KHÔNG LẶP LẠI Ý HOẶC CÂU HỎI TƯƠNG TỰ]:\n"
+                f"{listed}\n"
             )
-        return GeneratedLectureQuizResult(
-            quiz_title=f"Ôn tập nhanh: {lecture_title}"[:180],
-            questions=fallback_qs,
-        )
+
+        prompt = f"""Môn học: {course_title or "Đại học"}
+Phạm vi / Bộ đề: {lecture_title or "Bài giảng"}
+Lô câu hỏi: {b_idx + 1}/{len(batches)} — cần sinh ĐÚNG {batch_len} câu hỏi trắc nghiệm mới.
+Phân bổ mức độ nhận thức BẮT BUỘC cho lô này:
+{tier_instruction}
+Các mã REF_ID hợp lệ: {valid_ref_ids}
+Thuật ngữ sinh viên đang học trong Từ điển sống: {terms_str}
+{dedup_block}
+[NỘI DUNG & GHI CHÚ BÀI HỌC CHO LÔ {b_idx + 1}]:
+{context_str or lecture_title}
+
+Hãy sinh bộ đề trắc nghiệm gồm ĐÚNG {batch_len} câu hỏi chất lượng cao theo JSON schema yêu cầu.
+"""
+
+        batch_accepted: List[GeneratedQuizQuestion] = []
+        try:
+            llm = get_llm_client()
+            raw_res = llm.generate_structured(
+                prompt,
+                GeneratedLectureQuizResult,
+                system_instruction=QUIZ_GEN_SYSTEM_INSTRUCTION,
+            )
+            if not resolved_quiz_title and (raw_res.quiz_title or "").strip():
+                resolved_quiz_title = raw_res.quiz_title.strip()[:180]
+
+            for q_pos, q in enumerate(raw_res.questions or []):
+                if len(batch_accepted) >= batch_len:
+                    break
+                stem = (q.question_text or "").strip()
+                if not stem or _is_near_duplicate_stem(stem, seen_token_sets, threshold=0.82):
+                    continue
+
+                opts, c_idx = _normalize_quiz_options(q.options, q.correct_index)
+                # Ánh xạ ref_id -> (lecture_id, slide_number) an toàn
+                mapped_slide = ref_map.get(int(q.ref_id or 0))
+                if mapped_slide is None:
+                    mapped_slide = lec_slide_map.get((q.lecture_id, int(q.slide_number or 1)))
+                if mapped_slide is None:
+                    mapped_slide = slide_num_map.get(int(q.slide_number or 0))
+                if mapped_slide is None and batch_slides:
+                    mapped_slide = batch_slides[q_pos % len(batch_slides)]
+
+                resolved_ref = int(mapped_slide["ref_id"]) if mapped_slide else 1
+                resolved_lec_id = mapped_slide["lecture_id"] if mapped_slide else None
+                resolved_slide_no = int(mapped_slide["slide_number"]) if mapped_slide else max(1, int(q.slide_number or 1))
+                default_tag = batch_tags[min(len(batch_accepted), batch_len - 1)]
+                resolved_tag = _normalize_cognitive_tag(q.difficulty_tag, fallback=default_tag)
+
+                seen_stems.append(stem)
+                seen_token_sets.append(_question_stem_tokens(stem))
+                batch_accepted.append(
+                    GeneratedQuizQuestion(
+                        ref_id=resolved_ref,
+                        question_text=stem,
+                        options=opts,
+                        correct_index=c_idx,
+                        explanation=(q.explanation or "Xem lại nội dung trọng tâm tại trang tài liệu tham chiếu.").strip(),
+                        slide_number=resolved_slide_no,
+                        lecture_id=resolved_lec_id,
+                        difficulty_tag=resolved_tag,
+                    )
+                )
+        except Exception as e:
+            logger.error(f"Lỗi generate_lecture_quiz lô {b_idx + 1}/{len(batches)}: {e}")
+
+        # Bù chỉ các câu còn thiếu trong lô nếu LLM lỗi / trả thiếu / lọc trùng
+        missing_count = batch_len - len(batch_accepted)
+        if missing_count > 0:
+            missing_tags = batch_tags[len(batch_accepted) :]
+            fillers = _build_cognitive_fallback_questions(
+                lecture_title=lecture_title,
+                ordered_slides=all_candidate_slides,
+                needed_tags=missing_tags,
+                seen_stems=seen_stems,
+                seen_token_sets=seen_token_sets,
+                start_offset=len(all_questions) + len(batch_accepted),
+            )
+            batch_accepted.extend(fillers)
+
+        all_questions.extend(batch_accepted[:batch_len])
+
+    # Với chế độ Chuẩn đề thi: sắp xếp ổn định từ Dễ -> Khó
+    if norm_mode == "exam_standard":
+        all_questions.sort(key=lambda item: COGNITIVE_TIER_RANK.get(_normalize_cognitive_tag(item.difficulty_tag), 0))
+
+    final_title = resolved_quiz_title or f"Đề ôn {target_n} câu: {lecture_title}"
+    return GeneratedLectureQuizResult(
+        quiz_title=final_title[:180],
+        questions=all_questions[:target_n],
+    )
 
 

@@ -170,6 +170,9 @@ class StudyAiViewModel(
     private val _activeQuizPracticeWrongOnly = MutableStateFlow(false)
     val activeQuizPracticeWrongOnly: StateFlow<Boolean> = _activeQuizPracticeWrongOnly.asStateFlow()
 
+    private val _activeQuizExamMode = MutableStateFlow(false)
+    val activeQuizExamMode: StateFlow<Boolean> = _activeQuizExamMode.asStateFlow()
+
     private val _isGeneratingQuiz = MutableStateFlow(false)
     val isGeneratingQuiz: StateFlow<Boolean> = _isGeneratingQuiz.asStateFlow()
 
@@ -1460,19 +1463,68 @@ class StudyAiViewModel(
         if (cached.isNotEmpty()) _courseQuizzes.value = cached
     }
 
-    fun generateQuizForLecture(lectureId: Long = _currentLectureId.value, questionCount: Int = 5) {
-        if (lectureId <= 0L) {
-            _errorMessage.value = "Hãy chọn hoặc tạo một bài học trước khi sinh đề ôn tập."
+    fun generateQuizForLecture(lectureId: Long = _currentLectureId.value, questionCount: Int = 10) {
+        generateCourseOrLectureQuiz(
+            questionCount = questionCount,
+            cognitiveLevel = "exam_standard",
+            scope = "single",
+            lectureIds = if (lectureId > 0L) listOf(lectureId) else emptyList(),
+            prioritizeHeatmap = true,
+            startExamMode = questionCount >= 30,
+        )
+    }
+
+    fun generateCourseOrLectureQuiz(
+        questionCount: Int = 10,
+        cognitiveLevel: String = "exam_standard",
+        scope: String = "single",
+        lectureIds: List<Long> = emptyList(),
+        prioritizeHeatmap: Boolean = true,
+        startExamMode: Boolean = questionCount >= 30,
+    ) {
+        val courseId = _selectedCourseId.value
+        val fallbackLecId = _currentLectureId.value
+        val resolvedIds = when {
+            lectureIds.isNotEmpty() -> lectureIds.filter { it > 0L }.distinct()
+            scope == "single" && fallbackLecId > 0L -> listOf(fallbackLecId)
+            else -> emptyList()
+        }
+        if (courseId <= 0L && fallbackLecId <= 0L) {
+            _errorMessage.value = "Hãy chọn môn học hoặc bài học trước khi sinh đề ôn tập."
             return
         }
+        if (scope == "single" && resolvedIds.isEmpty()) {
+            _errorMessage.value = "Hãy chọn một bài học hoặc đổi sang phạm vi Tổng hợp cả môn."
+            return
+        }
+
         viewModelScope.launch {
             _isGeneratingQuiz.value = true
             _errorMessage.value = null
             try {
-                val res = apiService.generateLectureQuiz(lectureId, GenerateQuizRequestDto(questionCount))
+                val res = if (courseId > 0L) {
+                    apiService.generateCourseQuiz(
+                        courseId = courseId,
+                        request = GenerateCourseQuizRequestDto(
+                            questionCount = questionCount,
+                            cognitiveLevel = cognitiveLevel,
+                            scope = scope,
+                            lectureIds = resolvedIds,
+                            prioritizeHeatmap = prioritizeHeatmap,
+                        ),
+                    )
+                } else {
+                    apiService.generateLectureQuiz(
+                        lectureId = fallbackLecId,
+                        request = GenerateQuizRequestDto(
+                            questionCount = questionCount,
+                            cognitiveLevel = cognitiveLevel,
+                            prioritizeHeatmap = prioritizeHeatmap,
+                        ),
+                    )
+                }
                 if (res.isSuccessful && res.body() != null) {
                     val created = res.body()!!
-                    val courseId = _selectedCourseId.value
                     val updated = listOf(created) + _courseQuizzes.value.filterNot { it.id == created.id }
                     _courseQuizzes.value = updated
                     saveCourseQuizzesCache(courseId, updated)
@@ -1480,6 +1532,7 @@ class StudyAiViewModel(
                         if (c.id == courseId) c.copy(quizCount = updated.size) else c
                     }
                     _activeQuizPracticeWrongOnly.value = false
+                    _activeQuizExamMode.value = startExamMode
                     _activeQuiz.value = created
                     appContext?.let {
                         Toast.makeText(it, "Đã tạo & lưu \"${created.title}\"", Toast.LENGTH_SHORT).show()
@@ -1488,7 +1541,7 @@ class StudyAiViewModel(
                     _errorMessage.value = "Không thể tạo đề ôn tập (${res.code()})."
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "generateQuizForLecture error", e)
+                Log.e(TAG, "generateCourseOrLectureQuiz error", e)
                 _errorMessage.value = "Lỗi khi sinh đề ôn tập: ${e.message}"
             } finally {
                 _isGeneratingQuiz.value = false
@@ -1496,19 +1549,26 @@ class StudyAiViewModel(
         }
     }
 
-    fun openSavedQuiz(quiz: CourseQuizDto, wrongOnly: Boolean = false) {
+    fun openSavedQuiz(
+        quiz: CourseQuizDto,
+        wrongOnly: Boolean = false,
+        examMode: Boolean = !wrongOnly && quiz.questionCount >= 30,
+    ) {
         _activeQuizPracticeWrongOnly.value = wrongOnly
+        _activeQuizExamMode.value = if (wrongOnly) false else examMode
         _activeQuiz.value = quiz
     }
 
     fun dismissActiveQuiz() {
         _activeQuiz.value = null
         _activeQuizPracticeWrongOnly.value = false
+        _activeQuizExamMode.value = false
     }
 
     fun submitQuiz(
         quizId: Long,
         answersMap: Map<Long, Int>,
+        isPartialRetry: Boolean = false,
         onResult: (SubmitQuizResponseDto) -> Unit = {},
     ) {
         val currentQuiz = _courseQuizzes.value.find { it.id == quizId } ?: _activeQuiz.value ?: return
@@ -1518,7 +1578,13 @@ class StudyAiViewModel(
                 val reqItems = answersMap.entries.map { (qId, selIdx) ->
                     QuizAnswerInputDto(questionId = qId, selectedIndex = selIdx)
                 }
-                val res = apiService.submitQuizAttempt(quizId, SubmitQuizRequestDto(reqItems))
+                val res = apiService.submitQuizAttempt(
+                    quizId,
+                    SubmitQuizRequestDto(
+                        answers = reqItems,
+                        isPartialRetry = isPartialRetry,
+                    ),
+                )
                 if (res.isSuccessful && res.body() != null) {
                     val result = res.body()!!
                     val courseId = _selectedCourseId.value
@@ -1543,10 +1609,20 @@ class StudyAiViewModel(
 
             var correct = 0
             val gradedQuestions = currentQuiz.questions.map { q ->
-                val sel = answersMap[q.id]
-                val ok = sel != null && sel == q.correctIndex
-                if (ok) correct++
-                q.copy(lastSelectedIndex = sel, isLastCorrect = ok)
+                val wasAnswered = answersMap.containsKey(q.id)
+                if (isPartialRetry && !wasAnswered) {
+                    if (q.isLastCorrect == true) correct++
+                    q
+                } else {
+                    val sel = answersMap[q.id]?.takeIf { it >= 0 }
+                    val ok = sel != null && sel == q.correctIndex
+                    if (ok) correct++
+                    q.copy(
+                        lastSelectedIndex = sel,
+                        isLastCorrect = ok,
+                        wrongCount = if (!ok) q.wrongCount + 1 else q.wrongCount,
+                    )
+                }
             }
             val total = gradedQuestions.size
             val pct = if (total > 0) ((correct * 100f) / total).toInt() else 0

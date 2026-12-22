@@ -1764,6 +1764,122 @@ class StudyAiUnifiedController extends Controller
      * 9. KHO ĐỀ TRẮC NGHIỆM ÔN TẬP THEO MÔN HỌC (COURSE QUIZ BANK)
      * =========================================================================
      */
+    private function recommendedQuizMinutes(int $questionCount): int
+    {
+        return match (true) {
+            $questionCount <= 10 => 10,
+            $questionCount <= 15 => 15,
+            $questionCount <= 30 => 35,
+            default => 50,
+        };
+    }
+
+    /**
+     * Thu thập tín hiệu nhiệt trên từng slide ("lectureId:slideNo" => ['heat' => int, 'reasons' => string[]])
+     * từ 3 nguồn thật: khối Chưa hiểu, câu Quiz sai/sai lặp lại, ý Feynman/vấn đáp chưa giải quyết.
+     */
+    private function collectCourseSlideHeatSignals(int $courseId, array $lectureIds): array
+    {
+        $signals = [];
+        $addSignal = function (int $lecId, int $slideNo, int $baseHeat, string $reason) use (&$signals): void {
+            if ($lecId <= 0 || $slideNo <= 0) {
+                return;
+            }
+            $key = "{$lecId}:{$slideNo}";
+            if (!isset($signals[$key])) {
+                $signals[$key] = [
+                    'heat' => $baseHeat,
+                    'reasons' => [$reason],
+                ];
+            } else {
+                $signals[$key]['heat'] = min(99, max($signals[$key]['heat'], $baseHeat) + 10);
+                if (!in_array($reason, $signals[$key]['reasons'], true)) {
+                    $signals[$key]['reasons'][] = $reason;
+                }
+            }
+        };
+
+        if (!empty($lectureIds) && Schema::hasTable('lecture_slide_blocks')) {
+            $confused = DB::table('lecture_slide_blocks')
+                ->whereIn('lecture_id', $lectureIds)
+                ->where('is_confused', true)
+                ->get(['lecture_id', 'slide_page']);
+            foreach ($confused as $cb) {
+                $addSignal((int) $cb->lecture_id, max(1, (int) $cb->slide_page), 42, 'Chưa hiểu');
+            }
+        }
+
+        if (Schema::hasTable('course_quizzes') && Schema::hasTable('course_quiz_questions')) {
+            $hasWrongCol = Schema::hasColumn('course_quiz_questions', 'wrong_count');
+            $hasQLecCol = Schema::hasColumn('course_quiz_questions', 'lecture_id');
+            $selectCols = [
+                'q.slide_number',
+                'q.is_last_correct',
+                'cq.lecture_id as quiz_lecture_id',
+                $hasWrongCol ? 'q.wrong_count' : DB::raw('0 as wrong_count'),
+                $hasQLecCol ? 'q.lecture_id as question_lecture_id' : DB::raw('NULL as question_lecture_id'),
+            ];
+            $quizRows = DB::table('course_quiz_questions as q')
+                ->join('course_quizzes as cq', 'cq.id', '=', 'q.quiz_id')
+                ->where('cq.course_id', $courseId)
+                ->where(function ($query) use ($hasWrongCol) {
+                    $query->where('q.is_last_correct', false);
+                    if ($hasWrongCol) {
+                        $query->orWhere('q.wrong_count', '>=', 2);
+                    }
+                })
+                ->get($selectCols);
+            foreach ($quizRows as $qr) {
+                $lecId = $qr->question_lecture_id !== null
+                    ? (int) $qr->question_lecture_id
+                    : ($qr->quiz_lecture_id !== null ? (int) $qr->quiz_lecture_id : ($lectureIds[0] ?? 0));
+                $sNo = max(1, (int) ($qr->slide_number ?? 1));
+                $wCount = max(0, (int) ($qr->wrong_count ?? 0));
+                $stillWrong = ($qr->is_last_correct === 0 || $qr->is_last_correct === false);
+                $heat = $stillWrong ? min(92, 38 + min(36, 15 * max(1, $wCount))) : 28;
+                $reason = $stillWrong
+                    ? ($wCount >= 2 ? "Sai Quiz {$wCount} lần" : 'Sai Quiz')
+                    : "Từng sai {$wCount} lần";
+                $addSignal($lecId, $sNo, $heat, $reason);
+            }
+        }
+
+        if (Schema::hasTable('feynman_sessions')) {
+            $sessions = DB::table('feynman_sessions')
+                ->where('course_id', $courseId)
+                ->orderByDesc('id')
+                ->limit(15)
+                ->get(['lecture_id', 'gaps_json']);
+            foreach ($sessions as $fs) {
+                $gaps = json_decode((string) ($fs->gaps_json ?? '[]'), true);
+                if (!is_array($gaps)) {
+                    continue;
+                }
+                $lecId = $fs->lecture_id !== null ? (int) $fs->lecture_id : ($lectureIds[0] ?? 0);
+                foreach ($gaps as $gap) {
+                    if (!empty($gap['resolved'])) {
+                        continue;
+                    }
+                    $sNo = max(1, (int) ($gap['slide_number'] ?? 1));
+                    $issueType = (string) ($gap['issue_type'] ?? 'missing');
+                    $heat = match ($issueType) {
+                        'misconception' => 44,
+                        'oral_defense' => 40,
+                        default => 34,
+                    };
+                    $reason = match ($issueType) {
+                        'misconception' => 'Hiểu nhầm Feynman',
+                        'oral_defense' => 'Lúng túng vấn đáp',
+                        default => 'Bỏ sót Feynman',
+                    };
+                    $addSignal($lecId, $sNo, $heat, $reason);
+                }
+            }
+        }
+
+        return $signals;
+    }
+
     private function formatQuizRecord(object $quiz, ?string $lectureTitle = null, bool $includeQuestions = true): array
     {
         $questions = [];
@@ -1773,26 +1889,55 @@ class StudyAiUnifiedController extends Controller
                 ->orderBy('order_index')
                 ->orderBy('id')
                 ->get();
+
+            $qLecIds = [];
+            foreach ($qRows as $qr) {
+                if (property_exists($qr, 'lecture_id') && $qr->lecture_id !== null) {
+                    $qLecIds[] = (int) $qr->lecture_id;
+                }
+            }
+            $qLecIds = array_values(array_unique($qLecIds));
+            $qLecTitleMap = !empty($qLecIds)
+                ? DB::table('lectures')->whereIn('id', $qLecIds)->pluck('title', 'id')->all()
+                : [];
+
             foreach ($qRows as $qr) {
                 $opts = json_decode((string) ($qr->options_json ?? '[]'), true);
                 if (!is_array($opts)) {
                     $opts = [];
                 }
+                $qLecId = (property_exists($qr, 'lecture_id') && $qr->lecture_id !== null)
+                    ? (int) $qr->lecture_id
+                    : ($quiz->lecture_id !== null ? (int) $quiz->lecture_id : null);
+                $qLecTitle = ($qLecId !== null && isset($qLecTitleMap[$qLecId]))
+                    ? (string) $qLecTitleMap[$qLecId]
+                    : ($qLecId !== null && $quiz->lecture_id !== null && $qLecId === (int) $quiz->lecture_id ? $lectureTitle : null);
+
                 $questions[] = [
                     'id' => (int) $qr->id,
+                    'lecture_id' => $qLecId,
+                    'lecture_title' => $qLecTitle,
                     'order_index' => (int) $qr->order_index,
                     'question_text' => (string) $qr->question_text,
                     'options' => array_values(array_map('strval', $opts)),
                     'correct_index' => (int) $qr->correct_index,
                     'explanation' => (string) ($qr->explanation ?? ''),
                     'slide_number' => $qr->slide_number !== null ? (int) $qr->slide_number : null,
-                    'difficulty_tag' => (string) ($qr->difficulty_tag ?: 'core'),
+                    'difficulty_tag' => (string) ($qr->difficulty_tag ?: 'comprehension'),
                     'last_selected_index' => $qr->last_selected_index !== null ? (int) $qr->last_selected_index : null,
                     'is_last_correct' => $qr->is_last_correct !== null ? (bool) $qr->is_last_correct : null,
                     'wrong_count' => property_exists($qr, 'wrong_count') && $qr->wrong_count !== null ? (int) $qr->wrong_count : 0,
                 ];
             }
         }
+
+        $qCount = (int) $quiz->question_count;
+        $cogLevel = property_exists($quiz, 'cognitive_level') && $quiz->cognitive_level
+            ? (string) $quiz->cognitive_level
+            : 'exam_standard';
+        $timeLimit = property_exists($quiz, 'time_limit_minutes') && $quiz->time_limit_minutes !== null
+            ? (int) $quiz->time_limit_minutes
+            : $this->recommendedQuizMinutes($qCount);
 
         return [
             'id' => (int) $quiz->id,
@@ -1801,7 +1946,9 @@ class StudyAiUnifiedController extends Controller
             'lecture_title' => $lectureTitle,
             'title' => (string) $quiz->title,
             'source_label' => (string) ($quiz->source_label ?? ''),
-            'question_count' => (int) $quiz->question_count,
+            'cognitive_level' => $cogLevel,
+            'question_count' => $qCount,
+            'time_limit_minutes' => $timeLimit,
             'attempt_count' => (int) $quiz->attempt_count,
             'last_score_percent' => $quiz->last_score_percent !== null ? (int) $quiz->last_score_percent : null,
             'best_score_percent' => $quiz->best_score_percent !== null ? (int) $quiz->best_score_percent : null,
@@ -1812,34 +1959,102 @@ class StudyAiUnifiedController extends Controller
         ];
     }
 
-    private function buildFallbackQuizQuestions(string $lectureTitle, array $slidesPayload, int $targetCount): array
-    {
-        $pool = array_values(array_filter($slidesPayload, fn ($s) => trim((string) ($s['text'] ?? '')) !== '' || !empty($s['notes'])));
+    private function buildFallbackQuizQuestions(
+        string $scopeTitle,
+        array $slidesPayload,
+        int $targetCount,
+        string $cognitiveLevel = 'exam_standard'
+    ): array {
+        $pool = array_values(array_filter(
+            $slidesPayload,
+            fn ($s) => trim((string) ($s['text'] ?? '')) !== '' || !empty($s['notes'])
+        ));
         if (empty($pool)) {
             $pool = [[
+                'lecture_id' => null,
+                'lecture_title' => $scopeTitle,
                 'slide_number' => 1,
-                'title' => $lectureTitle,
-                'text' => "Nội dung trọng tâm của bài giảng {$lectureTitle}.",
+                'title' => $scopeTitle,
+                'text' => "Nội dung trọng tâm của {$scopeTitle}.",
                 'notes' => [],
                 'is_confused' => false,
+                'heat_score' => 0,
             ]];
         }
 
+        // Ưu tiên các slide nóng lên đầu vòng lặp fallback
+        usort($pool, fn ($a, $b) => ((int) ($b['heat_score'] ?? 0)) <=> ((int) ($a['heat_score'] ?? 0)));
+
+        $tags = [];
+        if (in_array($cognitiveLevel, ['comprehension', 'application', 'high_application'], true)) {
+            $tags = array_fill(0, $targetCount, $cognitiveLevel);
+        } else {
+            $nComp = (int) round($targetCount * 0.40);
+            $nHigh = (int) round($targetCount * 0.20);
+            $nApp = max(0, $targetCount - $nComp - $nHigh);
+            $tags = array_merge(
+                array_fill(0, $nComp, 'comprehension'),
+                array_fill(0, $nApp, 'application'),
+                array_fill(0, $nHigh, 'high_application')
+            );
+        }
+
+        $compTemplates = [
+            'Nhận định nào sau đây phản ánh đúng nhất khái niệm ở %s (%s)?',
+            'Phát biểu nào mô tả chuẩn xác nội dung trọng tâm tại %s (%s)?',
+        ];
+        $appTemplates = [
+            'Khi áp dụng kiến thức từ %s (%s) vào tình huống thực tế, lựa chọn nào đúng?',
+            'Vận dụng quy tắc/công thức nêu ở %s (%s), kết luận nào chính xác nhất?',
+        ];
+        $highTemplates = [
+            'Phân tích bẫy tư duy và điều kiện biên tại %s (%s): phát biểu nào vẫn ĐÚNG?',
+            'Tổng hợp nội dung ở %s (%s), lỗi sai nào cần tránh khi làm bài thi?',
+        ];
+
         $generated = [];
-        $count = min($targetCount, max(3, count($pool)));
-        for ($i = 0; $i < $count; $i++) {
-            $sl = $pool[$i % count($pool)];
+        $poolCount = count($pool);
+        for ($i = 0; $i < $targetCount; $i++) {
+            $sl = $pool[$i % $poolCount];
             $pNum = max(1, (int) ($sl['slide_number'] ?? 1));
+            $lecId = isset($sl['lecture_id']) && $sl['lecture_id'] !== null ? (int) $sl['lecture_id'] : null;
+            $lecTitle = trim((string) ($sl['lecture_title'] ?? ''));
             $sTitle = trim((string) ($sl['title'] ?? "Trang {$pNum}"));
-            $noteFirst = !empty($sl['notes']) ? trim((string) $sl['notes'][0]) : '';
-            $textFirst = trim(explode("\n", (string) ($sl['text'] ?? ''))[0] ?? '');
-            $fact = mb_substr($noteFirst !== '' ? $noteFirst : ($textFirst !== '' ? $textFirst : $sTitle), 0, 140);
+            $loc = $lecTitle !== '' ? "Trang {$pNum} ({$lecTitle})" : "Trang {$pNum}";
+            $tag = $tags[$i] ?? 'comprehension';
+
+            $hintPool = [];
+            foreach (($sl['notes'] ?? []) as $n) {
+                $t = trim((string) $n);
+                if ($t !== '') {
+                    $hintPool[] = $t;
+                }
+            }
+            foreach (explode("\n", (string) ($sl['text'] ?? '')) as $ln) {
+                $t = trim($ln);
+                if ($t !== '') {
+                    $hintPool[] = $t;
+                }
+            }
+            $rawFact = !empty($hintPool) ? $hintPool[$i % count($hintPool)] : $sTitle;
+            $fact = mb_substr($rawFact, 0, 145);
+
+            $templates = match ($tag) {
+                'application' => $appTemplates,
+                'high_application' => $highTemplates,
+                default => $compTemplates,
+            };
+            $stem = sprintf($templates[$i % count($templates)], $loc, mb_substr($sTitle, 0, 90));
+            if ($i >= $poolCount) {
+                $roundNo = intdiv($i, $poolCount) + 1;
+                $stem .= " (Ý #{$roundNo})";
+            }
 
             $opts = [
                 $fact,
-                "Không có mối liên hệ nào với nội dung Trang {$pNum}",
-                "Chỉ đúng khi loại bỏ các điều kiện nêu trong {$sTitle}",
-                "Là phát biểu trái ngược với định nghĩa trong bài {$lectureTitle}",
+                "Không có mối liên hệ nào với nội dung tại {$loc}",
+                "Chỉ đúng khi bỏ qua các ràng buộc nêu trong {$sTitle}",
+                "Là phát biểu trái ngược với định nghĩa trong {$scopeTitle}",
             ];
             $shift = $i % 4;
             $rotated = [];
@@ -1849,21 +2064,58 @@ class StudyAiUnifiedController extends Controller
             ksort($rotated);
 
             $generated[] = [
-                'question_text' => "Phát biểu nào sau đây đúng nhất với kiến thức trọng tâm ở Trang {$pNum} ({$sTitle})?",
+                'lecture_id' => $lecId,
+                'question_text' => $stem,
                 'options' => array_values($rotated),
                 'correct_index' => $shift,
-                'explanation' => "Căn cứ nội dung Trang {$pNum}: {$fact}",
+                'explanation' => "Căn cứ nội dung {$loc}: {$fact}",
                 'slide_number' => $pNum,
-                'difficulty_tag' => !empty($sl['is_confused']) ? 'exam_trap' : 'core',
+                'difficulty_tag' => $tag,
             ];
         }
         return $generated;
     }
 
+    public function generateCourseQuiz(Request $request, int $courseId)
+    {
+        if (!Schema::hasTable('course_quizzes') || !Schema::hasTable('course_quiz_questions')) {
+            return response()->json(['error' => 'Bảng course_quizzes chưa được tạo. Hãy chạy php artisan migrate.'], 500);
+        }
+
+        $course = DB::table('courses')->where('id', $courseId)->first();
+        if (!$course) {
+            return response()->json(['error' => 'Không tìm thấy môn học.'], 404);
+        }
+
+        $validated = $request->validate([
+            'question_count' => 'nullable|integer|min:3|max:45',
+            'cognitive_level' => 'nullable|string|in:exam_standard,comprehension,application,high_application',
+            'scope' => 'nullable|string|in:single,selected,course',
+            'lecture_ids' => 'nullable|array',
+            'lecture_ids.*' => 'integer',
+            'prioritize_heatmap' => 'nullable|boolean',
+        ]);
+
+        $questionCount = (int) ($validated['question_count'] ?? 10);
+        $cognitiveLevel = (string) ($validated['cognitive_level'] ?? 'exam_standard');
+        $scopeMode = (string) ($validated['scope'] ?? 'course');
+        $prioritizeHeatmap = array_key_exists('prioritize_heatmap', $validated)
+            ? (bool) $validated['prioritize_heatmap']
+            : true;
+        $requestedIds = array_values(array_unique(array_map('intval', $validated['lecture_ids'] ?? [])));
+
+        return $this->generateQuizInternal(
+            $courseId,
+            $requestedIds,
+            $questionCount,
+            $cognitiveLevel,
+            $prioritizeHeatmap,
+            $scopeMode
+        );
+    }
+
     public function generateLectureQuiz(Request $request, int $lectureId)
     {
-        @set_time_limit(300);
-
         if (!Schema::hasTable('course_quizzes') || !Schema::hasTable('course_quiz_questions')) {
             return response()->json(['error' => 'Bảng course_quizzes chưa được tạo. Hãy chạy php artisan migrate.'], 500);
         }
@@ -1874,49 +2126,129 @@ class StudyAiUnifiedController extends Controller
         }
 
         $validated = $request->validate([
-            'question_count' => 'nullable|integer|min:3|max:15',
+            'question_count' => 'nullable|integer|min:3|max:45',
+            'cognitive_level' => 'nullable|string|in:exam_standard,comprehension,application,high_application',
+            'scope' => 'nullable|string|in:single,selected,course',
+            'lecture_ids' => 'nullable|array',
+            'lecture_ids.*' => 'integer',
+            'prioritize_heatmap' => 'nullable|boolean',
         ]);
-        $questionCount = (int) ($validated['question_count'] ?? 6);
-        $courseId = (int) $lecture->course_id;
+
+        $questionCount = (int) ($validated['question_count'] ?? 10);
+        $cognitiveLevel = (string) ($validated['cognitive_level'] ?? 'exam_standard');
+        $scopeMode = (string) ($validated['scope'] ?? 'single');
+        $prioritizeHeatmap = array_key_exists('prioritize_heatmap', $validated)
+            ? (bool) $validated['prioritize_heatmap']
+            : true;
+        $requestedIds = array_values(array_unique(array_map('intval', $validated['lecture_ids'] ?? [])));
+        if ($scopeMode === 'single' && empty($requestedIds)) {
+            $requestedIds = [$lectureId];
+        }
+
+        return $this->generateQuizInternal(
+            (int) $lecture->course_id,
+            $requestedIds,
+            $questionCount,
+            $cognitiveLevel,
+            $prioritizeHeatmap,
+            $scopeMode
+        );
+    }
+
+    private function generateQuizInternal(
+        int $courseId,
+        array $targetLectureIds,
+        int $questionCount,
+        string $cognitiveLevel,
+        bool $prioritizeHeatmap,
+        string $scopeMode
+    ) {
+        @set_time_limit(360);
+
         $course = DB::table('courses')->where('id', $courseId)->first();
         $courseTitle = $course ? (string) $course->name : 'Môn học';
 
-        $blocksByPage = DB::table('lecture_slide_blocks')
-            ->where('lecture_id', $lectureId)
+        $lecQuery = DB::table('lectures')->where('course_id', $courseId)->orderBy('id');
+        if ($scopeMode !== 'course' && !empty($targetLectureIds)) {
+            $lecQuery->whereIn('id', $targetLectureIds);
+        }
+        $targetLectures = $lecQuery->get();
+        if ($targetLectures->isEmpty()) {
+            return response()->json(['error' => 'Môn học chưa có bài giảng nào để tạo đề. Hãy thêm ít nhất 1 bài học trước.'], 422);
+        }
+
+        $resolvedLecIds = $targetLectures->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $validLecIdSet = array_fill_keys($resolvedLecIds, true);
+        $lectureTitleMap = [];
+        foreach ($targetLectures as $l) {
+            $lectureTitleMap[(int) $l->id] = (string) $l->title;
+        }
+
+        $isSingleLecture = count($targetLectures) === 1;
+        $singleLectureId = $isSingleLecture ? $resolvedLecIds[0] : null;
+        $scopeTitle = $isSingleLecture
+            ? (string) $targetLectures->first()->title
+            : "Tổng hợp {$courseTitle} (" . count($targetLectures) . " bài)";
+
+        // Tín hiệu vùng nóng Heatmap trên các bài được chọn
+        $heatSignals = $prioritizeHeatmap
+            ? $this->collectCourseSlideHeatSignals($courseId, $resolvedLecIds)
+            : [];
+
+        $blocksAll = DB::table('lecture_slide_blocks')
+            ->whereIn('lecture_id', $resolvedLecIds)
+            ->orderBy('lecture_id')
             ->orderBy('slide_page')
             ->orderBy('block_index')
             ->get()
-            ->groupBy('slide_page');
+            ->groupBy('lecture_id');
 
-        $notesByBlock = DB::table('inline_block_notes')
-            ->where('lecture_id', $lectureId)
+        $notesAll = DB::table('inline_block_notes')
+            ->whereIn('lecture_id', $resolvedLecIds)
             ->get()
-            ->groupBy('block_id');
+            ->groupBy('lecture_id');
 
         $slidesPayload = [];
-        if ($blocksByPage->isNotEmpty()) {
-            foreach ($blocksByPage as $pageNum => $bList) {
+        $hotspotSlidesCount = 0;
+
+        foreach ($targetLectures as $lec) {
+            $lId = (int) $lec->id;
+            $lTitle = (string) $lec->title;
+            $lecBlocks = ($blocksAll->get($lId) ?? collect())->groupBy('slide_page');
+            $lecNotesByBlock = ($notesAll->get($lId) ?? collect())->groupBy('block_id');
+
+            foreach ($lecBlocks as $pageNum => $bList) {
+                $pNum = max(1, (int) $pageNum);
                 $first = $bList->first();
-                $pTitle = $first ? trim((string) $first->original_slide_text) : "Trang {$pageNum}";
+                $pTitle = $first ? trim((string) $first->original_slide_text) : "Trang {$pNum}";
                 $pText = $bList->pluck('original_slide_text')->implode("\n");
                 $isConfused = $bList->contains(fn ($b) => (bool) $b->is_confused);
                 $pageNotes = [];
                 foreach ($bList as $blk) {
-                    foreach (($notesByBlock->get($blk->block_id) ?? collect()) as $n) {
+                    foreach (($lecNotesByBlock->get($blk->block_id) ?? collect()) as $n) {
                         $pageNotes[] = trim((string) $n->explanation_text);
                     }
                 }
+                $hKey = "{$lId}:{$pNum}";
+                $hData = $heatSignals[$hKey] ?? ['heat' => ($isConfused ? 42 : 0), 'reasons' => ($isConfused ? ['Chưa hiểu'] : [])];
+                $hScore = (int) ($hData['heat'] ?? 0);
+                if ($hScore >= 28 || $isConfused) {
+                    $hotspotSlidesCount++;
+                }
+
                 $slidesPayload[] = [
-                    'slide_number' => (int) $pageNum,
+                    'lecture_id' => $lId,
+                    'lecture_title' => $lTitle,
+                    'slide_number' => $pNum,
                     'title' => mb_substr($pTitle, 0, 140),
                     'text' => mb_substr($pText, 0, 900),
                     'notes' => array_slice(array_values(array_filter($pageNotes)), 0, 5),
                     'is_confused' => $isConfused,
+                    'heat_score' => $hScore,
+                    'heat_reasons' => array_values($hData['reasons'] ?? []),
                 ];
             }
-
         }
-
 
         $savedTerms = [];
         if (Schema::hasTable('living_dictionary_entries')) {
@@ -1937,13 +2269,16 @@ class StudyAiUnifiedController extends Controller
             $aiUrl .= '/api/v1';
         }
 
-        $quizTitle = "Ôn tập: {$lecture->title}";
+        $quizTitle = $isSingleLecture
+            ? "Ôn tập ({$questionCount} câu): {$scopeTitle}"
+            : "Đề tổng hợp {$courseTitle} ({$questionCount} câu)";
         $questions = [];
         try {
-            $resp = Http::timeout(90)->post("{$aiUrl}/pipeline/quizzes/generate", [
+            $resp = Http::timeout(240)->post("{$aiUrl}/pipeline/quizzes/generate", [
                 'course_title' => $courseTitle,
-                'lecture_title' => (string) $lecture->title,
+                'lecture_title' => $scopeTitle,
                 'question_count' => $questionCount,
+                'cognitive_level' => $cognitiveLevel,
                 'slides' => $slidesPayload,
                 'saved_terms' => $savedTerms,
             ]);
@@ -1957,27 +2292,67 @@ class StudyAiUnifiedController extends Controller
                 }
             }
         } catch (\Throwable $e) {
-            Log::warning("generateLectureQuiz AI fallback for lecture #{$lectureId}: " . $e->getMessage());
+            Log::warning("generateQuizInternal AI fallback for course #{$courseId}: " . $e->getMessage());
         }
 
         if (empty($questions)) {
-            $questions = $this->buildFallbackQuizQuestions((string) $lecture->title, $slidesPayload, $questionCount);
+            $questions = $this->buildFallbackQuizQuestions($scopeTitle, $slidesPayload, $questionCount, $cognitiveLevel);
         }
 
-        $quizId = DB::transaction(function () use ($courseId, $lectureId, $lecture, $quizTitle, $questions) {
-            $cleanTitle = mb_substr(trim($quizTitle) ?: "Ôn tập: {$lecture->title}", 0, 240);
-            $sourceLabel = mb_substr("Bài #{$lectureId} • {$lecture->title}", 0, 155);
-            $newQuizId = DB::table('course_quizzes')->insertGetId([
+        $hasCogCol = Schema::hasColumn('course_quizzes', 'cognitive_level');
+        $hasTimeCol = Schema::hasColumn('course_quizzes', 'time_limit_minutes');
+        $hasQLecCol = Schema::hasColumn('course_quiz_questions', 'lecture_id');
+
+        $quizId = DB::transaction(function () use (
+            $courseId,
+            $singleLectureId,
+            $resolvedLecIds,
+            $validLecIdSet,
+            $targetLectures,
+            $scopeMode,
+            $scopeTitle,
+            $quizTitle,
+            $questions,
+            $cognitiveLevel,
+            $hotspotSlidesCount,
+            $prioritizeHeatmap,
+            $hasCogCol,
+            $hasTimeCol,
+            $hasQLecCol
+        ) {
+            $cleanTitle = mb_substr(trim($quizTitle) ?: "Ôn tập: {$scopeTitle}", 0, 240);
+            $lecCount = count($targetLectures);
+            if ($lecCount === 1 && $singleLectureId !== null) {
+                $sourceLabel = "Bài #{$singleLectureId} • {$scopeTitle}";
+            } elseif ($scopeMode === 'course') {
+                $sourceLabel = "Tổng hợp cả môn ({$lecCount} bài)";
+            } else {
+                $sourceLabel = "Tổng hợp {$lecCount} bài chọn lọc";
+            }
+            if ($prioritizeHeatmap && $hotspotSlidesCount > 0) {
+                $sourceLabel .= ' • Ưu tiên vùng nóng';
+            }
+            $sourceLabel = mb_substr($sourceLabel, 0, 155);
+
+            $quizInsert = [
                 'course_id' => $courseId,
-                'lecture_id' => $lectureId,
+                'lecture_id' => $singleLectureId,
                 'title' => $cleanTitle,
                 'source_label' => $sourceLabel,
                 'question_count' => count($questions),
                 'attempt_count' => 0,
                 'created_at' => now(),
                 'updated_at' => now(),
-            ]);
+            ];
+            if ($hasCogCol) {
+                $quizInsert['cognitive_level'] = $cognitiveLevel;
+            }
+            if ($hasTimeCol) {
+                $quizInsert['time_limit_minutes'] = $this->recommendedQuizMinutes(count($questions));
+            }
+            $newQuizId = DB::table('course_quizzes')->insertGetId($quizInsert);
 
+            $fallbackLecId = $singleLectureId ?? $resolvedLecIds[0];
             foreach (array_values($questions) as $idx => $q) {
                 $opts = array_values(array_slice(array_map('strval', $q['options'] ?? []), 0, 4));
                 while (count($opts) < 4) {
@@ -1985,11 +2360,15 @@ class StudyAiUnifiedController extends Controller
                 }
                 $correctIdx = max(0, min(3, (int) ($q['correct_index'] ?? 0)));
                 $slideNum = isset($q['slide_number']) && (int) $q['slide_number'] > 0 ? (int) $q['slide_number'] : 1;
-                $diffTag = in_array($q['difficulty_tag'] ?? 'core', ['core', 'application', 'exam_trap'], true)
-                    ? (string) $q['difficulty_tag']
-                    : 'core';
+                $rawTag = (string) ($q['difficulty_tag'] ?? 'comprehension');
+                $diffTag = match ($rawTag) {
+                    'core' => 'comprehension',
+                    'exam_trap' => 'high_application',
+                    'comprehension', 'application', 'high_application' => $rawTag,
+                    default => 'comprehension',
+                };
 
-                DB::table('course_quiz_questions')->insert([
+                $qRow = [
                     'quiz_id' => $newQuizId,
                     'order_index' => $idx + 1,
                     'question_text' => (string) ($q['question_text'] ?? 'Câu hỏi ôn tập'),
@@ -2000,15 +2379,23 @@ class StudyAiUnifiedController extends Controller
                     'difficulty_tag' => $diffTag,
                     'created_at' => now(),
                     'updated_at' => now(),
-                ]);
+                ];
+                if ($hasQLecCol) {
+                    $candidateLecId = isset($q['lecture_id']) && $q['lecture_id'] !== null ? (int) $q['lecture_id'] : null;
+                    $qRow['lecture_id'] = ($candidateLecId !== null && isset($validLecIdSet[$candidateLecId]))
+                        ? $candidateLecId
+                        : $fallbackLecId;
+                }
+                DB::table('course_quiz_questions')->insert($qRow);
             }
 
             return (int) $newQuizId;
         });
 
         $createdQuiz = DB::table('course_quizzes')->where('id', $quizId)->first();
+        $singleTitle = $singleLectureId !== null ? ($lectureTitleMap[$singleLectureId] ?? null) : null;
         return response()->json(
-            $this->formatQuizRecord($createdQuiz, (string) $lecture->title, true),
+            $this->formatQuizRecord($createdQuiz, $singleTitle, true),
             201
         );
     }
@@ -2072,9 +2459,10 @@ class StudyAiUnifiedController extends Controller
         }
 
         $validated = $request->validate([
-            'answers' => 'required|array',
+            'answers' => 'present|array',
             'answers.*.question_id' => 'required|integer',
             'answers.*.selected_index' => 'required|integer|min:-1|max:3',
+            'is_partial_retry' => 'nullable|boolean',
         ]);
 
         $answerMap = [];
@@ -2089,27 +2477,33 @@ class StudyAiUnifiedController extends Controller
 
         $total = $qRows->count();
         $correctCount = 0;
-        $slideTotal = [];
-        $slideCorrect = [];
+        $slideTotalByLec = [];
+        $slideCorrectByLec = [];
 
         $hasWrongCountCol = Schema::hasColumn('course_quiz_questions', 'wrong_count');
+        $hasQLecCol = Schema::hasColumn('course_quiz_questions', 'lecture_id');
+        $isPartialRetry = $request->has('is_partial_retry')
+            ? (bool) $request->input('is_partial_retry')
+            : (count($answerMap) > 0 && count($answerMap) < $total);
 
-        DB::transaction(function () use ($qRows, $answerMap, $quizId, $quiz, $total, $hasWrongCountCol, &$correctCount, &$slideTotal, &$slideCorrect) {
-            $isPartialRetry = (count($answerMap) > 0 && count($answerMap) < $total);
+        DB::transaction(function () use ($qRows, $answerMap, $quizId, $quiz, $total, $hasWrongCountCol, $hasQLecCol, $isPartialRetry, &$correctCount, &$slideTotalByLec, &$slideCorrectByLec) {
             foreach ($qRows as $qr) {
                 $qId = (int) $qr->id;
                 $wasAnsweredNow = array_key_exists($qId, $answerMap);
+                $qLecId = ($hasQLecCol && $qr->lecture_id !== null)
+                    ? (int) $qr->lecture_id
+                    : ($quiz->lecture_id !== null ? (int) $quiz->lecture_id : 0);
 
                 if ($isPartialRetry && !$wasAnsweredNow) {
                     $isCorrect = ($qr->is_last_correct !== null && (bool) $qr->is_last_correct);
                     if ($isCorrect) {
                         $correctCount++;
                     }
-                    if ($qr->slide_number !== null && (int) $qr->slide_number > 0) {
-                        $sNum = (int) $qr->slide_number;
-                        $slideTotal[$sNum] = ($slideTotal[$sNum] ?? 0) + 1;
+                    if ($qLecId > 0 && $qr->slide_number !== null && (int) $qr->slide_number > 0) {
+                        $sKey = "{$qLecId}:" . ((int) $qr->slide_number);
+                        $slideTotalByLec[$sKey] = ($slideTotalByLec[$sKey] ?? 0) + 1;
                         if ($isCorrect) {
-                            $slideCorrect[$sNum] = ($slideCorrect[$sNum] ?? 0) + 1;
+                            $slideCorrectByLec[$sKey] = ($slideCorrectByLec[$sKey] ?? 0) + 1;
                         }
                     }
                     continue;
@@ -2120,11 +2514,11 @@ class StudyAiUnifiedController extends Controller
                 if ($isCorrect) {
                     $correctCount++;
                 }
-                if ($qr->slide_number !== null && (int) $qr->slide_number > 0) {
-                    $sNum = (int) $qr->slide_number;
-                    $slideTotal[$sNum] = ($slideTotal[$sNum] ?? 0) + 1;
+                if ($qLecId > 0 && $qr->slide_number !== null && (int) $qr->slide_number > 0) {
+                    $sKey = "{$qLecId}:" . ((int) $qr->slide_number);
+                    $slideTotalByLec[$sKey] = ($slideTotalByLec[$sKey] ?? 0) + 1;
                     if ($isCorrect) {
-                        $slideCorrect[$sNum] = ($slideCorrect[$sNum] ?? 0) + 1;
+                        $slideCorrectByLec[$sKey] = ($slideCorrectByLec[$sKey] ?? 0) + 1;
                     }
                 }
 
@@ -2159,8 +2553,8 @@ class StudyAiUnifiedController extends Controller
         $scorePercent = $total > 0 ? (int) round(($correctCount / $total) * 100) : 0;
         $mindmapUpdated = false;
 
-        if ($quiz->lecture_id && Schema::hasTable('course_mindmap_leaves')) {
-            if ($scorePercent >= 80) {
+        if (Schema::hasTable('course_mindmap_leaves')) {
+            if ($quiz->lecture_id && $scorePercent >= 80) {
                 $affected = DB::table('course_mindmap_leaves')
                     ->where('course_id', $quiz->course_id)
                     ->where('lecture_id', $quiz->lecture_id)
@@ -2168,20 +2562,23 @@ class StudyAiUnifiedController extends Controller
                     ->update(['is_mastered' => true, 'updated_at' => now()]);
                 $mindmapUpdated = $affected > 0;
             } else {
-                $masteredSlides = [];
-                foreach ($slideTotal as $sNum => $tCount) {
-                    if ($tCount > 0 && ($slideCorrect[$sNum] ?? 0) === $tCount) {
-                        $masteredSlides[] = $sNum;
+                $masteredByLec = [];
+                foreach ($slideTotalByLec as $sKey => $tCount) {
+                    if ($tCount > 0 && ($slideCorrectByLec[$sKey] ?? 0) === $tCount) {
+                        [$lecStr, $slideStr] = explode(':', $sKey);
+                        $masteredByLec[(int) $lecStr][] = (int) $slideStr;
                     }
                 }
-                if (!empty($masteredSlides)) {
+                foreach ($masteredByLec as $mLecId => $mSlides) {
                     $affected = DB::table('course_mindmap_leaves')
                         ->where('course_id', $quiz->course_id)
-                        ->where('lecture_id', $quiz->lecture_id)
-                        ->whereIn('slide_number', $masteredSlides)
+                        ->where('lecture_id', $mLecId)
+                        ->whereIn('slide_number', $mSlides)
                         ->where('is_mastered', false)
                         ->update(['is_mastered' => true, 'updated_at' => now()]);
-                    $mindmapUpdated = $affected > 0;
+                    if ($affected > 0) {
+                        $mindmapUpdated = true;
+                    }
                 }
             }
         }
@@ -2326,6 +2723,7 @@ class StudyAiUnifiedController extends Controller
         // Tín hiệu 2: Câu hỏi Quiz làm sai hoặc sai lặp lại nhiều lần
         if (Schema::hasTable('course_quizzes') && Schema::hasTable('course_quiz_questions')) {
             $hasWrongCol = Schema::hasColumn('course_quiz_questions', 'wrong_count');
+            $hasQLecCol = Schema::hasColumn('course_quiz_questions', 'lecture_id');
             $quizRows = DB::table('course_quiz_questions as q')
                 ->join('course_quizzes as cq', 'cq.id', '=', 'q.quiz_id')
                 ->where('cq.course_id', $courseId)
@@ -2345,11 +2743,14 @@ class StudyAiUnifiedController extends Controller
                     'cq.lecture_id',
                     'cq.title as quiz_title',
                     $hasWrongCol ? 'q.wrong_count' : DB::raw('0 as wrong_count'),
+                    $hasQLecCol ? 'q.lecture_id as question_lecture_id' : DB::raw('NULL as question_lecture_id'),
                 ])
                 ->get();
 
             foreach ($quizRows as $qr) {
-                $lecId = $qr->lecture_id !== null ? (int) $qr->lecture_id : ($lectureIds[0] ?? 0);
+                $lecId = $qr->question_lecture_id !== null
+                    ? (int) $qr->question_lecture_id
+                    : ($qr->lecture_id !== null ? (int) $qr->lecture_id : ($lectureIds[0] ?? 0));
                 $sNo = $qr->slide_number !== null && (int) $qr->slide_number > 0 ? (int) $qr->slide_number : 1;
                 $wCount = max(0, (int) ($qr->wrong_count ?? 0));
                 $stillWrong = ($qr->is_last_correct === 0 || $qr->is_last_correct === false);

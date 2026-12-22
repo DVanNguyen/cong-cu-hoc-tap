@@ -102,7 +102,8 @@ fun KnowledgeRoadmapScreen(
     courseQuizzes: List<CourseQuizDto> = emptyList(),
     isGeneratingQuiz: Boolean = false,
     onRequestGenerateQuiz: () -> Unit = {},
-    onOpenQuiz: (CourseQuizDto, wrongOnly: Boolean) -> Unit = { _, _ -> },
+    onRequestGenerateHeatmapQuiz: (() -> Unit)? = null,
+    onOpenQuiz: (CourseQuizDto, wrongOnly: Boolean, examMode: Boolean) -> Unit = { _, _, _ -> },
     onDeleteQuiz: (Long) -> Unit = {},
     selectedViewMode: RoadmapViewMode? = null,
     onViewModeChange: ((RoadmapViewMode) -> Unit)? = null,
@@ -292,7 +293,8 @@ fun KnowledgeRoadmapScreen(
                         readiness = examReadiness,
                         courseQuizzes = courseQuizzes,
                         onNavigateToLectureSlide = onNavigateToLectureSlide,
-                        onOpenQuizWrongOnly = { quiz -> onOpenQuiz(quiz, true) },
+                        onOpenQuizWrongOnly = { quiz -> onOpenQuiz(quiz, true, false) },
+                        onGenerateHeatmapQuiz = onRequestGenerateHeatmapQuiz ?: onRequestGenerateQuiz,
                     )
                 }
             } else if (viewMode == RoadmapViewMode.QUIZZES) {
@@ -793,6 +795,7 @@ private fun ExamReadinessHeatmapSection(
     courseQuizzes: List<CourseQuizDto>,
     onNavigateToLectureSlide: (lectureId: Int, slideNo: Int, timestampSec: Float) -> Unit,
     onOpenQuizWrongOnly: (CourseQuizDto) -> Unit,
+    onGenerateHeatmapQuiz: () -> Unit = {},
 ) {
     val semantics = StudyAiExtras.colors
     var showAllPriorities by remember { mutableStateOf(false) }
@@ -894,6 +897,28 @@ private fun ExamReadinessHeatmapSection(
                         fg = semantics.primaryText,
                         modifier = Modifier.weight(1f),
                     )
+                }
+
+                if ((counts?.hotspotSlidesCount ?: 0) > 0) {
+                    Button(
+                        onClick = onGenerateHeatmapQuiz,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = StudyAiPalette.PrimaryCobalt,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp),
+                    ) {
+                        Icon(Icons.Default.Quiz, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Tạo đề tổng hợp lấp lỗ hổng",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
                 }
             }
         }

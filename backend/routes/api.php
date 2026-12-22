@@ -52,6 +52,7 @@ Route::prefix('v1')->group(function () {
     Route::post('feynman/evaluate', [StudyAiUnifiedController::class, 'evaluateFeynmanVoice']);
     Route::post('feynman/sessions/{sessionId}/reply', [StudyAiUnifiedController::class, 'replyFeynmanOralQuestion']);
     Route::get('courses/{courseId}/exam-readiness', [StudyAiUnifiedController::class, 'getCourseExamReadiness']);
+    Route::post('courses/{courseId}/quizzes/generate', [StudyAiUnifiedController::class, 'generateCourseQuiz']);
     Route::post('lectures/{lectureId}/quizzes/generate', [StudyAiUnifiedController::class, 'generateLectureQuiz']);
     Route::get('courses/{courseId}/quizzes', [StudyAiUnifiedController::class, 'getCourseQuizzes']);
     Route::get('quizzes/{quizId}', [StudyAiUnifiedController::class, 'getQuizDetail']);

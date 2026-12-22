@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                     val courseQuizzes by viewModel.courseQuizzes.collectAsState()
                     val activeQuiz by viewModel.activeQuiz.collectAsState()
                     val activeQuizPracticeWrongOnly by viewModel.activeQuizPracticeWrongOnly.collectAsState()
+                    val activeQuizExamMode by viewModel.activeQuizExamMode.collectAsState()
                     val isGeneratingQuiz by viewModel.isGeneratingQuiz.collectAsState()
                     val isSubmittingQuiz by viewModel.isSubmittingQuiz.collectAsState()
                     val isOfflineMode by viewModel.isOfflineMode.collectAsState()
@@ -171,12 +172,25 @@ class MainActivity : ComponentActivity() {
                             courseQuizzes = courseQuizzes,
                             activeQuiz = activeQuiz,
                             activeQuizPracticeWrongOnly = activeQuizPracticeWrongOnly,
+                            activeQuizExamMode = activeQuizExamMode,
                             isGeneratingQuiz = isGeneratingQuiz,
                             isSubmittingQuiz = isSubmittingQuiz,
                             onGenerateLectureQuiz = { lecId, count -> viewModel.generateQuizForLecture(lecId, count) },
-                            onOpenSavedQuiz = { quiz, wrongOnly -> viewModel.openSavedQuiz(quiz, wrongOnly) },
+                            onGenerateQuizWithOptions = { spec ->
+                                viewModel.generateCourseOrLectureQuiz(
+                                    questionCount = spec.questionCount,
+                                    cognitiveLevel = spec.cognitiveLevel,
+                                    scope = spec.scope,
+                                    lectureIds = spec.lectureIds,
+                                    prioritizeHeatmap = spec.prioritizeHeatmap,
+                                    startExamMode = spec.startExamMode,
+                                )
+                            },
+                            onOpenSavedQuiz = { quiz, wrongOnly, examMode -> viewModel.openSavedQuiz(quiz, wrongOnly, examMode) },
                             onDismissActiveQuiz = { viewModel.dismissActiveQuiz() },
-                            onSubmitQuizAttempt = { quizId, answers -> viewModel.submitQuiz(quizId, answers) },
+                            onSubmitQuizAttempt = { quizId, answers, isPartial ->
+                                viewModel.submitQuiz(quizId, answers, isPartialRetry = isPartial)
+                            },
                             onDeleteQuiz = { quizId -> viewModel.deleteQuiz(quizId) },
                             isOfflineCache = isOfflineMode,
                             onUpdateInlineNote = { noteId, newText -> viewModel.updateInlineNote(noteId, newText) },

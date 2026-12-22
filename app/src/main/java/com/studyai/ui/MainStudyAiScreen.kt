@@ -104,7 +104,9 @@ import com.studyai.ui.notes.ChapterUiModel
 import com.studyai.ui.notes.CompactAudioPlayerBar
 import com.studyai.ui.notes.InlineSlideNoteDocumentScreen
 import com.studyai.ui.quiz.GenerateQuizOptionsDialog
+import com.studyai.ui.quiz.GenerateQuizOptionsSpec
 import com.studyai.ui.quiz.InteractiveQuizPlayerDialog
+import com.studyai.ui.quiz.QuizGenerationScope
 import com.studyai.ui.roadmap.CourseMindmapUiState
 import com.studyai.ui.roadmap.MasteryFilter
 import com.studyai.ui.theme.StudyAiExtras
@@ -173,12 +175,14 @@ fun MainStudyAiScreen(
     courseQuizzes: List<CourseQuizDto> = emptyList(),
     activeQuiz: CourseQuizDto? = null,
     activeQuizPracticeWrongOnly: Boolean = false,
+    activeQuizExamMode: Boolean = false,
     isGeneratingQuiz: Boolean = false,
     isSubmittingQuiz: Boolean = false,
     onGenerateLectureQuiz: ((Long, Int) -> Unit)? = null,
-    onOpenSavedQuiz: ((CourseQuizDto, Boolean) -> Unit)? = null,
+    onGenerateQuizWithOptions: ((GenerateQuizOptionsSpec) -> Unit)? = null,
+    onOpenSavedQuiz: ((CourseQuizDto, Boolean, Boolean) -> Unit)? = null,
     onDismissActiveQuiz: (() -> Unit)? = null,
-    onSubmitQuizAttempt: ((Long, Map<Long, Int>) -> Unit)? = null,
+    onSubmitQuizAttempt: ((Long, Map<Long, Int>, Boolean) -> Unit)? = null,
     onDeleteQuiz: ((Long) -> Unit)? = null,
     isOfflineCache: Boolean = false,
     onUpdateInlineNote: (String, String) -> Unit = { _, _ -> },
@@ -226,6 +230,7 @@ fun MainStudyAiScreen(
     var selectedTab by remember { mutableStateOf(StudyAiTab.NOTES) }
     var roadmapViewMode by remember { mutableStateOf(RoadmapViewMode.MINDMAP) }
     var showGenerateQuizDialog by remember { mutableStateOf(false) }
+    var quizDialogDefaultScope by remember { mutableStateOf(QuizGenerationScope.SINGLE) }
     var showCourseManagerSheet by remember { mutableStateOf(false) }
     var showLecturePickerSheet by remember { mutableStateOf(false) }
     var showServerConfigDialog by remember { mutableStateOf(false) }
@@ -424,9 +429,12 @@ fun MainStudyAiScreen(
                                     }
                                 }
 
-                                if (inlinePages.isNotEmpty() && onGenerateLectureQuiz != null) {
+                                if (inlinePages.isNotEmpty() && (onGenerateQuizWithOptions != null || onGenerateLectureQuiz != null)) {
                                     Surface(
-                                        onClick = { showGenerateQuizDialog = true },
+                                        onClick = {
+                                            quizDialogDefaultScope = QuizGenerationScope.SINGLE
+                                            showGenerateQuizDialog = true
+                                        },
                                         shape = RoundedCornerShape(StudyAiTokens.InnerRadius),
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.heightIn(min = 40.dp),
@@ -568,8 +576,11 @@ fun MainStudyAiScreen(
                                 },
                                 savedQuizzesCountForLecture = courseQuizzes.count { it.lectureId == currentLectureId },
                                 isGeneratingQuiz = isGeneratingQuiz,
-                                onGenerateQuizClick = if (onGenerateLectureQuiz != null && currentLectureId > 0L) {
-                                    { showGenerateQuizDialog = true }
+                                onGenerateQuizClick = if ((onGenerateQuizWithOptions != null || onGenerateLectureQuiz != null) && currentLectureId > 0L) {
+                                    {
+                                        quizDialogDefaultScope = QuizGenerationScope.SINGLE
+                                        showGenerateQuizDialog = true
+                                    }
                                 } else null,
                                 onOpenQuizBankClick = {
                                     roadmapViewMode = RoadmapViewMode.QUIZZES
@@ -626,8 +637,15 @@ fun MainStudyAiScreen(
                                 },
                                 courseQuizzes = courseQuizzes,
                                 isGeneratingQuiz = isGeneratingQuiz,
-                                onRequestGenerateQuiz = { showGenerateQuizDialog = true },
-                                onOpenQuiz = { quiz, wrongOnly -> onOpenSavedQuiz?.invoke(quiz, wrongOnly) },
+                                onRequestGenerateQuiz = {
+                                    quizDialogDefaultScope = if (chapters.size > 1) QuizGenerationScope.COURSE else QuizGenerationScope.SINGLE
+                                    showGenerateQuizDialog = true
+                                },
+                                onRequestGenerateHeatmapQuiz = {
+                                    quizDialogDefaultScope = if (chapters.isNotEmpty()) QuizGenerationScope.COURSE else QuizGenerationScope.SINGLE
+                                    showGenerateQuizDialog = true
+                                },
+                                onOpenQuiz = { quiz, wrongOnly, examMode -> onOpenSavedQuiz?.invoke(quiz, wrongOnly, examMode) },
                                 onDeleteQuiz = { qId -> onDeleteQuiz?.invoke(qId) },
                                 selectedViewMode = roadmapViewMode,
                                 onViewModeChange = { roadmapViewMode = it },
@@ -747,12 +765,21 @@ fun MainStudyAiScreen(
 
                 if (showGenerateQuizDialog) {
                     GenerateQuizOptionsDialog(
+                        courseName = activeCourseName,
+                        currentLectureId = currentLectureId,
                         lectureTitle = cleanLectureTitle,
+                        availableLectures = chapters.map { it.id to it.title },
+                        hotspotSlidesCount = examReadiness?.counts?.hotspotSlidesCount ?: 0,
+                        defaultScope = quizDialogDefaultScope,
                         isGenerating = isGeneratingQuiz,
                         onDismiss = { showGenerateQuizDialog = false },
-                        onConfirmGenerate = { qCount ->
+                        onConfirmGenerate = { spec ->
                             showGenerateQuizDialog = false
-                            onGenerateLectureQuiz?.invoke(currentLectureId, qCount)
+                            if (onGenerateQuizWithOptions != null) {
+                                onGenerateQuizWithOptions(spec)
+                            } else {
+                                onGenerateLectureQuiz?.invoke(currentLectureId, spec.questionCount)
+                            }
                         },
                     )
                 }
@@ -761,9 +788,12 @@ fun MainStudyAiScreen(
                     InteractiveQuizPlayerDialog(
                         quiz = quizToPlay,
                         practiceWrongOnly = activeQuizPracticeWrongOnly,
+                        initialExamMode = activeQuizExamMode,
                         isSubmitting = isSubmittingQuiz,
                         onDismiss = { onDismissActiveQuiz?.invoke() },
-                        onSubmitAttempt = { quizId, answers -> onSubmitQuizAttempt?.invoke(quizId, answers) },
+                        onSubmitAttempt = { quizId, answers, isPartial ->
+                            onSubmitQuizAttempt?.invoke(quizId, answers, isPartial)
+                        },
                         onJumpToSlideInNotes = { lecId, slideNo ->
                             val resolvedLec = (lecId ?: currentLectureId).toInt().coerceAtLeast(1)
                             handleNavigateToChapterSlide(resolvedLec, slideNo.coerceAtLeast(1), 0f)

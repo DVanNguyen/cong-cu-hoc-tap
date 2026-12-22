@@ -159,6 +159,12 @@ interface StudyAiApiService {
         @Path("courseId") courseId: Long
     ): Response<CourseExamReadinessResponseDto>
 
+    @POST("api/v1/courses/{courseId}/quizzes/generate")
+    suspend fun generateCourseQuiz(
+        @Path("courseId") courseId: Long,
+        @Body request: GenerateCourseQuizRequestDto = GenerateCourseQuizRequestDto()
+    ): Response<CourseQuizDto>
+
     @POST("api/v1/lectures/{lectureId}/quizzes/generate")
     suspend fun generateLectureQuiz(
         @Path("lectureId") lectureId: Long,

@@ -125,6 +125,35 @@ EN_PROSE_COLLISION_WORDS = COMMON_EN_UPPER_STOPWORDS | {
     "IF", "GO",
 }
 
+# Các mẫu câu ảo giác phụ đề YouTube/Amara kinh điển của Faster-Whisper tiếng Việt & tiếng Anh khi gặp tạp âm/im lặng
+WHISPER_HALLUCINATION_SUBSTRINGS: Tuple[str, ...] = (
+    "ghiền mì gõ",
+    "hãy subscribe cho kênh",
+    "đăng ký kênh để không bỏ lỡ",
+    "nhấn like và đăng ký kênh",
+    "nhấn chuông thông báo",
+    "cảm ơn các bạn đã theo dõi video",
+    "cảm ơn các bạn đã xem video",
+    "hẹn gặp lại các bạn trong những video tiếp theo",
+    "hẹn gặp lại ở các video sau",
+    "phụ đề được thực hiện bởi",
+    "amara.org",
+    "la la school",
+    "subtitles by the amara",
+    "thank you for watching this video",
+    "don't forget to like and subscribe",
+)
+
+WHISPER_STANDALONE_NOISE_PHRASES = {
+    "thank you",
+    "thanks for watching",
+    "cảm ơn các bạn",
+    "cảm ơn đã xem",
+    "xin chào và hẹn gặp lại",
+    "phụ đề bởi",
+    "subscribe",
+}
+
 
 class _GeminiASRSegmentItem(BaseModel):
     seg_id: int = Field(description="Số thứ tự đoạn VAD bắt đầu từ 1")
@@ -595,6 +624,97 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
         }
         return merged_segments, metadata
 
+    @staticmethod
+    def _collapse_repeated_ngrams(text: str, max_ngram: int = 5, min_repeats: int = 4) -> str:
+        """Thu gọn các vòng lặp n-gram liên tiếp (>= min_repeats lần) do Whisper bị kẹt decode."""
+        tokens = text.split()
+        if len(tokens) < min_repeats:
+            return text
+
+        out: List[str] = []
+        i = 0
+        n_total = len(tokens)
+        while i < n_total:
+            collapsed_here = False
+            max_k = min(max_ngram, (n_total - i) // min_repeats)
+            for k in range(max_k, 0, -1):
+                unit_lower = [t.lower().strip(".,!?;:()[]\"'") for t in tokens[i : i + k]]
+                if not any(unit_lower):
+                    continue
+                reps = 1
+                while i + (reps + 1) * k <= n_total:
+                    nxt_lower = [
+                        t.lower().strip(".,!?;:()[]\"'")
+                        for t in tokens[i + reps * k : i + (reps + 1) * k]
+                    ]
+                    if nxt_lower == unit_lower:
+                        reps += 1
+                    else:
+                        break
+                if reps >= min_repeats:
+                    out.extend(tokens[i : i + k])
+                    i += reps * k
+                    collapsed_here = True
+                    break
+            if not collapsed_here:
+                out.append(tokens[i])
+                i += 1
+        return " ".join(out)
+
+    @staticmethod
+    def _clean_or_reject_whisper_segment(
+        raw_text: str,
+        initial_prompt: Optional[str] = None,
+        no_speech_prob: float = 0.0,
+        avg_logprob: float = 0.0,
+        compression_ratio: float = 1.0,
+    ) -> Optional[str]:
+        """
+        Bộ lọc 3 tầng chống ảo giác Faster-Whisper tiếng Việt & tiếng Anh:
+        1. Ngưỡng tin cậy âm học (no_speech_prob / avg_logprob / compression_ratio).
+        2. Chặn câu rác phụ đề YouTube/Amara & lỗi nhại lại initial_prompt.
+        3. Thu gọn vòng lặp từ/cụm từ (repetition loop).
+        """
+        text = " ".join((raw_text or "").split()).strip()
+        if sum(1 for c in text if c.isalnum()) < 2:
+            return None
+
+        # Tầng 1: Confidence & Compression Gate
+        if no_speech_prob >= 0.90:
+            return None
+        if no_speech_prob >= 0.75 and avg_logprob <= -0.85:
+            return None
+        if compression_ratio > 2.65 and avg_logprob < -0.70:
+            return None
+
+        # Tầng 2: Subtitle Hallucination & initial_prompt Echo Filter
+        lower_text = text.lower()
+        for bad_sub in WHISPER_HALLUCINATION_SUBSTRINGS:
+            if bad_sub in lower_text:
+                return None
+
+        norm = " ".join(re.sub(r"[^\w\s]", " ", lower_text).split())
+        if not norm or norm in WHISPER_STANDALONE_NOISE_PHRASES:
+            return None
+
+        if initial_prompt:
+            prompt_norm = " ".join(re.sub(r"[^\w\s]", " ", initial_prompt.lower()).split())
+            if (
+                (norm.startswith("bài giảng môn ") and "thuật ngữ" in norm)
+                or (norm.startswith("lecture on ") and "terms" in norm)
+                or norm.startswith("key terms ")
+                or (len(norm.split()) >= 5 and prompt_norm and norm in prompt_norm)
+            ):
+                return None
+
+        # Tầng 3: Repetition Loop Collapse
+        orig_word_count = len(text.split())
+        collapsed = SlideAwareASREngine._collapse_repeated_ngrams(text)
+        if compression_ratio > 2.8 and len(set(collapsed.lower().split())) <= 2 and orig_word_count >= 10:
+            return None
+
+        return collapsed.strip() or None
+
     def _transcribe_via_faster_whisper(
         self,
         audio_input: Any,
@@ -632,6 +752,11 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
                     batch_size=8,
                     vad_filter=use_vad,
                     vad_parameters=vad_opts,
+                    condition_on_previous_text=False,
+                    no_speech_threshold=0.62,
+                    log_prob_threshold=-1.0,
+                    compression_ratio_threshold=2.4,
+                    repetition_penalty=1.05,
                     beam_size=5,
                 )
                 used_batched = True
@@ -647,6 +772,10 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
                 vad_filter=use_vad,
                 vad_parameters=vad_opts,
                 condition_on_previous_text=False,
+                no_speech_threshold=0.62,
+                log_prob_threshold=-1.0,
+                compression_ratio_threshold=2.4,
+                repetition_penalty=1.05,
                 beam_size=5,
                 temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
             )
@@ -655,27 +784,36 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
         lang_prob = round(float(getattr(info, "language_probability", 1.0)), 4)
 
         output_segments: List[Dict[str, Any]] = []
+        filtered_count = 0
         try:
-            for idx, seg in enumerate(segments_iter, start=1):
+            for seg in segments_iter:
                 raw_text = " ".join(seg.text.split()).strip()
-                if not raw_text:
+                cleaned_text = self._clean_or_reject_whisper_segment(
+                    raw_text=raw_text,
+                    initial_prompt=bias["initial_prompt"],
+                    no_speech_prob=float(getattr(seg, "no_speech_prob", 0.0) or 0.0),
+                    avg_logprob=float(getattr(seg, "avg_logprob", 0.0) or 0.0),
+                    compression_ratio=float(getattr(seg, "compression_ratio", 1.0) or 1.0),
+                )
+                if not cleaned_text:
+                    filtered_count += 1
                     continue
                 final_text = (
                     self.recover_slide_domain_terms(
-                        raw_text,
+                        cleaned_text,
                         slide_terms or [],
                         detected_language=detected_lang,
                     )
                     if apply_glossary_post_fix
-                    else raw_text
+                    else cleaned_text
                 )
                 output_segments.append(
                     {
-                        "segment_id": idx,
+                        "segment_id": len(output_segments) + 1,
                         "start_sec": round(float(seg.start), 2),
                         "end_sec": round(float(seg.end), 2),
                         "language": detected_lang,
-                        "raw_asr_text": raw_text,
+                        "raw_asr_text": cleaned_text,
                         "text": final_text,
                     }
                 )
@@ -687,12 +825,16 @@ Hãy nghe tệp âm thanh đính kèm và phiên âm CHÍNH XÁC TỪNG ĐOẠN 
         except Exception as e:
             logger.error(f"Unexpected error in Faster-Whisper stream: {e}")
 
+        if filtered_count > 0:
+            logger.info(f"Faster-Whisper hallucination filter removed {filtered_count} noisy/echo/hallucinated segments.")
+
         metadata = {
             "requested_language": normalized_lang or "auto",
             "detected_language": detected_lang,
             "language_probability": lang_prob,
             "duration_sec": round(float(getattr(info, "duration", duration_hint_sec)), 2),
             "model_name": f"faster-whisper/{self.model_name} ({self.device}{'+batched' if used_batched else ''})",
+            "filtered_hallucinations": filtered_count,
         }
         return output_segments, metadata
 

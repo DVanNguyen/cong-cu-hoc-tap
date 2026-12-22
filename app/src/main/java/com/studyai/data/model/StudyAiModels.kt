@@ -311,18 +311,30 @@ data class FeynmanEvalResponseDto(
 // 7. KHO ĐỀ TRẮC NGHIỆM ÔN TẬP THEO MÔN HỌC (COURSE QUIZ BANK)
 // ============================================================================
 data class GenerateQuizRequestDto(
-    @SerializedName("question_count") val questionCount: Int = 5,
+    @SerializedName("question_count") val questionCount: Int = 10,
+    @SerializedName("cognitive_level") val cognitiveLevel: String = "exam_standard",
+    @SerializedName("prioritize_heatmap") val prioritizeHeatmap: Boolean = true,
+)
+
+data class GenerateCourseQuizRequestDto(
+    @SerializedName("question_count") val questionCount: Int = 10,
+    @SerializedName("cognitive_level") val cognitiveLevel: String = "exam_standard",
+    val scope: String = "single", // "single" | "selected" | "course"
+    @SerializedName("lecture_ids") val lectureIds: List<Long> = emptyList(),
+    @SerializedName("prioritize_heatmap") val prioritizeHeatmap: Boolean = true,
 )
 
 data class QuizQuestionDto(
     val id: Long = 0L,
+    @SerializedName("lecture_id") val lectureId: Long? = null,
+    @SerializedName("lecture_title") val lectureTitle: String? = null,
     @SerializedName("order_index") val orderIndex: Int = 1,
     @SerializedName("question_text") val questionText: String = "",
     val options: List<String> = emptyList(),
     @SerializedName("correct_index") val correctIndex: Int = 0,
     val explanation: String = "",
     @SerializedName("slide_number") val slideNumber: Int? = null,
-    @SerializedName("difficulty_tag") val difficultyTag: String = "core",
+    @SerializedName("difficulty_tag") val difficultyTag: String = "comprehension",
     @SerializedName("last_selected_index") val lastSelectedIndex: Int? = null,
     @SerializedName("is_last_correct") val isLastCorrect: Boolean? = null,
     @SerializedName("wrong_count") val wrongCount: Int = 0,
@@ -335,7 +347,9 @@ data class CourseQuizDto(
     @SerializedName("lecture_title") val lectureTitle: String? = null,
     val title: String = "",
     @SerializedName("source_label") val sourceLabel: String = "",
+    @SerializedName("cognitive_level") val cognitiveLevel: String = "exam_standard",
     @SerializedName("question_count") val questionCount: Int = 0,
+    @SerializedName("time_limit_minutes") val timeLimitMinutes: Int? = null,
     @SerializedName("attempt_count") val attemptCount: Int = 0,
     @SerializedName("last_score_percent") val lastScorePercent: Int? = null,
     @SerializedName("best_score_percent") val bestScorePercent: Int? = null,
@@ -357,6 +371,7 @@ data class QuizAnswerInputDto(
 
 data class SubmitQuizRequestDto(
     val answers: List<QuizAnswerInputDto>,
+    @SerializedName("is_partial_retry") val isPartialRetry: Boolean = false,
 )
 
 data class SubmitQuizResponseDto(
